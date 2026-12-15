@@ -242,6 +242,7 @@ pub struct OutputNode {
     matrix: Arc<MixMatrix>,
     meter: Arc<PeakMeter>,
     mix: Vec<f32>,
+    mono_route: Vec<f32>,
     queues: Queues<OutputCommand>,
 }
 
@@ -261,6 +262,7 @@ impl OutputNode {
                 matrix,
                 meter,
                 mix: vec![0.0; MAX_BLOCK_FRAMES * BUS_CHANNELS],
+                mono_route: vec![0.0; MAX_BLOCK_FRAMES * BUS_CHANNELS],
                 queues,
             },
             handle,
@@ -293,7 +295,16 @@ impl OutputNode {
             for (input, lane) in self.lanes.iter_mut().enumerate() {
                 if let Some(lane) = lane {
                     let gain = self.matrix.effective_gain(input, self.index);
-                    lane.render_add(mix, gain);
+                    use crate::RouteChannel;
+                    match self.matrix.route_channel(input, self.index) {
+                        RouteChannel::Stereo => lane.render_add(mix, gain),
+                        channel => {
+                            let work = &mut self.mono_route[..mix.len()];
+                            work.fill(0.0);
+                            lane.render_add(work, gain);
+                            route_mono(mix, work, channel);
+                        }
+                    }
                 }
             }
             self.meter.update(mix);
@@ -316,10 +327,26 @@ impl OutputNode {
     }
 }
 
+fn route_mono(mix: &mut [f32], source: &[f32], channel: crate::RouteChannel) {
+    let index = usize::from(channel == crate::RouteChannel::Right);
+    for (dest, source) in mix.chunks_exact_mut(2).zip(source.chunks_exact(2)) {
+        dest[index] += 0.5 * (source[0] + source[1]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::lane::{lane, LaneSpec};
+
+    #[test]
+    fn mono_routes_only_reach_their_requested_channel() {
+        let mut mix = [0.0; 4];
+        route_mono(&mut mix, &[0.5, 0.9, -0.5, -0.1], crate::RouteChannel::Left);
+        assert_eq!(mix, [0.7, 0.0, -0.3, 0.0]);
+        route_mono(&mut mix, &[0.2, 0.0, -0.4, -0.2], crate::RouteChannel::Right);
+        assert_eq!(mix, [0.7, 0.1, -0.3, -0.3]);
+    }
 
     struct Sim {
         input: InputNode,

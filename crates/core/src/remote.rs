@@ -44,6 +44,13 @@ struct Binding {
 }
 
 #[derive(Deserialize, Debug, PartialEq)]
+struct Route {
+    input: usize,
+    output: usize,
+    gain: Gain,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Request {
     SetGain {
@@ -97,6 +104,11 @@ enum Request {
         communications: bool,
     },
     GetMixerDevices,
+    SetRoutes {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        routes: Vec<Route>,
+    },
     SetDeviceBindings {
         #[serde(rename = "requestId")]
         request_id: String,
@@ -346,6 +358,12 @@ enum Push<'a> {
     Icons { icons: &'a Icons },
     Devices(&'a crate::WindowsAudio),
     MixerDevices(&'a crate::Devices),
+    RoutesResult {
+        #[serde(rename = "requestId")]
+        request_id: &'a str,
+        applied: bool,
+        error: Option<String>,
+    },
     DeviceBindingsResult {
         #[serde(rename = "requestId")]
         request_id: &'a str,
@@ -426,6 +444,15 @@ fn serve(state: &AppState, stream: TcpStream) -> Result<(), Box<dyn std::error::
                             Ok(devices) => send(&mut ws, &Push::MixerDevices(&devices))?,
                             Err(message) => send(&mut ws, &Push::Error { message })?,
                         }
+                        continue;
+                    }
+                    Ok(Request::SetRoutes { request_id, routes }) => {
+                        let result = set_routes(state, routes);
+                        send(&mut ws, &Push::RoutesResult {
+                            request_id: &request_id,
+                            applied: result.is_ok(),
+                            error: result.err(),
+                        })?;
                         continue;
                     }
                     Ok(Request::SetDeviceBindings { request_id, inputs, outputs }) => {
@@ -588,7 +615,7 @@ fn handle(state: &AppState, req: Request) -> Result<bool, String> {
             );
             return Ok(true);
         }
-        Request::GetMixerDevices | Request::SetDeviceBindings { .. } => {
+        Request::GetMixerDevices | Request::SetDeviceBindings { .. } | Request::SetRoutes { .. } => {
             return Err("Unexpected mixer request".into());
         }
         Request::Hello { plugin, .. } => {
@@ -605,6 +632,23 @@ fn handle(state: &AppState, req: Request) -> Result<bool, String> {
         let _ = crate::send(state, Command::Osd(note));
     }
     Ok(false)
+}
+
+fn set_routes(state: &AppState, routes: Vec<Route>) -> Result<(), String> {
+    crate::state::update_config(state, |config| {
+        let mut seen = std::collections::BTreeSet::new();
+        for route in routes {
+            if !seen.insert((route.input, route.output)) || !route.gain.db.is_finite() {
+                return Err("Duplicate or invalid mixer route".into());
+            }
+            let gain = config.gains.get_mut(route.input)
+                .and_then(|row| row.get_mut(route.output))
+                .ok_or_else(|| "Mixer route does not exist".to_string())?;
+            *gain = route.gain;
+        }
+        Ok(())
+    })?;
+    crate::send(state, Command::ApplyGains)
 }
 
 fn set_bindings(state: &AppState, inputs: &[Binding], outputs: &[Binding]) -> Result<(), String> {

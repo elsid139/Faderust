@@ -157,9 +157,18 @@ pub struct OutputEntry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Channel {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Gain {
     pub db: f32,
     pub muted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<Channel>,
 }
 
 impl Default for Gain {
@@ -167,6 +176,7 @@ impl Default for Gain {
         Self {
             db: 0.0,
             muted: false,
+            channel: None,
         }
     }
 }
@@ -396,6 +406,7 @@ mod tests {
         c.gains[0][0] = Gain {
             db: -6.5,
             muted: true,
+            channel: None,
         };
         c.inputs[0].fx.gate = true;
         c.inputs[0].fx.low_cut_hz = 80.0;
@@ -417,6 +428,7 @@ mod tests {
         c.gains[0][0] = Gain {
             db: -6.5,
             muted: true,
+            channel: None,
         };
         c.save(&path).unwrap();
         // Zweite Speicherung: altes config.toml muss als .bak daneben liegen.
@@ -455,10 +467,12 @@ mod tests {
         c.gains[row][0] = Gain {
             db: -9.0,
             muted: false,
+            channel: None,
         };
         c.gains[row][1] = Gain {
             db: 0.0,
             muted: true,
+            channel: None,
         };
         c.save(&path).unwrap();
 

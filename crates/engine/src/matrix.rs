@@ -1,6 +1,14 @@
 //! Mix matrix: one gain and mute switch per (input, output) pair.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RouteChannel {
+    #[default]
+    Stereo,
+    Left,
+    Right,
+}
 
 /// Gains shared between the UI and the audio threads. All access is atomic,
 /// so the audio thread never waits on the UI.
@@ -11,6 +19,7 @@ pub struct MixMatrix {
     /// Linear gain as `f32` bits, row-major by input.
     gains: Box<[AtomicU32]>,
     muted: Box<[AtomicBool]>,
+    channels: Box<[AtomicU8]>,
     /// Pairs the engine keeps silent whatever the fader says (feedback loops).
     blocked: Box<[AtomicBool]>,
     /// Master gain per output (linear `f32` bits), applied on top of the pairs.
@@ -29,6 +38,7 @@ impl MixMatrix {
             outputs,
             gains: (0..n).map(|_| AtomicU32::new(1.0f32.to_bits())).collect(),
             muted: (0..n).map(|_| AtomicBool::new(false)).collect(),
+            channels: (0..n).map(|_| AtomicU8::new(0)).collect(),
             blocked: (0..n).map(|_| AtomicBool::new(false)).collect(),
             master: (0..outputs)
                 .map(|_| AtomicU32::new(1.0f32.to_bits()))
@@ -90,6 +100,18 @@ impl MixMatrix {
 
     pub fn gain(&self, input: usize, output: usize) -> f32 {
         f32::from_bits(self.gains[self.index(input, output)].load(Relaxed))
+    }
+
+    pub fn set_route_channel(&self, input: usize, output: usize, channel: RouteChannel) {
+        self.channels[self.index(input, output)].store(channel as u8, Relaxed);
+    }
+
+    pub fn route_channel(&self, input: usize, output: usize) -> RouteChannel {
+        match self.channels[self.index(input, output)].load(Relaxed) {
+            1 => RouteChannel::Left,
+            2 => RouteChannel::Right,
+            _ => RouteChannel::Stereo,
+        }
     }
 
     pub fn set_muted(&self, input: usize, output: usize, muted: bool) {

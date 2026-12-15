@@ -785,7 +785,7 @@ mod tests {
     }
 
     fn set_db(state: &AppState, input: usize, db: f32) {
-        state.config.lock().unwrap().gains[input][0] = Gain { db, muted: false };
+        state.config.lock().unwrap().gains[input][0] = Gain { db, muted: false, channel: None };
     }
 
     #[test]

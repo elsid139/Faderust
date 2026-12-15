@@ -1966,6 +1966,7 @@ impl App {
                         .unwrap_or(Gain {
                             db: 0.0,
                             muted: true,
+                            channel: None,
                         })
                 })
                 .collect();
