@@ -664,6 +664,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixer_binding_uses_exact_ids_and_bounds_checks_slots() {
+        let devices = vec![crate::Device { id: "wasapi:id".into(), name: "Headset".into() }];
+        let mut slots = vec!["Default".to_owned()];
+        let binding = |slot, id: &str| Binding { slot, device_id: id.into() };
+        assert!(bind_slots(&[binding(1, "wasapi:id")], &devices, slots.iter_mut()).is_err());
+        assert!(bind_slots(&[binding(0, "Headset")], &devices, slots.iter_mut()).is_err());
+        assert_eq!(slots[0], "Default");
+        assert!(bind_slots(&[binding(0, "wasapi:id")], &devices, slots.iter_mut()).is_ok());
+        assert_eq!(slots[0], "wasapi:id");
+    }
+
+    #[test]
     fn state_matches_tracks_the_config() {
         let mut config = Config::default();
         let state = State::of(&config);

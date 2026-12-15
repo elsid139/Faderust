@@ -396,10 +396,14 @@ pub fn save_config(config: Config, state: &AppState) -> Result<(), String> {
 
 /// Edits the presets and writes the file right away.
 pub fn edit_presets(state: &AppState, f: impl FnOnce(&mut Config) -> bool) -> Result<bool, String> {
-    let mut changed = false;
-    update_config(state, |config| {
-        changed = f(config);
-        Ok(())
+    let mut config = state.config.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = f(&mut config);
+    // An edit is visible to the user even when its immediate save fails.
+    config.save(&state.path).map_err(|e| {
+        format!(
+            "{}: {e}",
+            faderust_engine::lang::tr("Konfiguration nicht gespeichert", "Configuration not saved")
+        )
     })?;
     Ok(changed)
 }
