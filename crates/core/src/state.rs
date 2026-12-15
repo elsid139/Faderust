@@ -244,45 +244,58 @@ pub fn get_usb_cable(state: &AppState) -> cable::Status {
     cable::status(configured)
 }
 
+static USB_CHANGE: Mutex<()> = Mutex::new(());
+
 /// Turns Faderust's USB cable on or off and remembers the choice.
 pub fn set_usb_cable(enabled: bool, state: &AppState) -> Result<(), String> {
-    // Starting the server can wait for a busy port: not under the lock.
-    let cables = state
-        .config
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .usb_cables;
+    let _change = USB_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+    let (before, count) = {
+        let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        (config.usb_cable, cable::clamp_count(config.usb_cables))
+    };
     if enabled {
-        cable::start(cable::clamp_count(cables))?;
+        cable::start(count)?;
     } else {
         cable::stop();
     }
-    let config = {
-        let mut config = state.config.lock().unwrap_or_else(|e| e.into_inner());
+    let saved = update_config(state, |config| {
         config.usb_cable = enabled;
-        config.clone()
-    };
-    config.save(&state.path).map_err(|e| e.to_string())
+        Ok(())
+    });
+    if saved.is_err() && before != enabled {
+        if before {
+            let _ = cable::start(count);
+        } else {
+            cable::stop();
+        }
+    }
+    saved
 }
 
 /// How many USB cables to offer; a running server restarts with the new number.
 pub fn set_usb_cable_count(count: u8, state: &AppState) -> Result<(), String> {
+    let _change = USB_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
     let count = cable::clamp_count(count);
-    let enabled = {
-        let mut config = state.config.lock().unwrap_or_else(|e| e.into_inner());
-        config.usb_cables = count as u8;
-        config.usb_cable
+    let (enabled, before) = {
+        let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        (config.usb_cable, cable::clamp_count(config.usb_cables))
     };
-    if enabled {
+    if enabled && count != before {
         cable::stop();
-        cable::start(count)?;
+        if let Err(error) = cable::start(count) {
+            let _ = cable::start(before);
+            return Err(error);
+        }
     }
-    let config = state
-        .config
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    config.save(&state.path).map_err(|e| e.to_string())
+    let saved = update_config(state, |config| {
+        config.usb_cables = count as u8;
+        Ok(())
+    });
+    if saved.is_err() && enabled && count != before {
+        cable::stop();
+        let _ = cable::start(before);
+    }
+    saved
 }
 
 /// One-time setup of the USB cable: installs usbip-win2 and the attach task.
@@ -357,28 +370,48 @@ pub fn plugin_status(bundled: Option<String>, link: remote::Link) -> StreamDeckS
     }
 }
 
+/// Apply an edit on the latest configuration while serializing disk writes.
+pub fn edit_device_config(
+    state: &AppState,
+    edit: impl FnOnce(&mut Config) -> Result<(), String>,
+) -> Result<(), String> {
+    update_config(state, edit)?;
+    send(state, Command::Reconfigure)
+}
+
+pub(crate) fn update_config(
+    state: &AppState,
+    edit: impl FnOnce(&mut Config) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut current = state.config.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = current.clone();
+    edit(&mut next)?;
+    let next = next.normalized();
+    if *current != next {
+        next.save(&state.path).map_err(|e| {
+            format!(
+                "{}: {e}",
+                faderust_engine::lang::tr("Konfiguration nicht gespeichert", "Configuration not saved")
+            )
+        })?;
+        *current = next;
+    }
+    Ok(())
+}
+
 /// Replaces the configuration (after normalising) and tells the engine.
 pub fn save_config(config: Config, state: &AppState) -> Result<(), String> {
-    let config = config.normalized();
-    config.save(&state.path).map_err(|e| {
-        format!(
-            "{}: {e}",
-            faderust_engine::lang::tr("Konfiguration nicht gespeichert", "Configuration not saved")
-        )
-    })?;
-    *state.config.lock().unwrap_or_else(|e| e.into_inner()) = config;
-    send(state, Command::Reconfigure)
+    edit_device_config(state, |current| {
+        *current = config;
+        Ok(())
+    })
 }
 
 /// Edits the presets and writes the file right away.
 pub fn edit_presets(state: &AppState, f: impl FnOnce(&mut Config) -> bool) -> Result<bool, String> {
-    // Edit under the lock, write the copy outside it: a slow disk must not
-    // freeze the window.
-    let (changed, config) = {
-        let mut config = state.config.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = f(&mut config);
-        (changed, config.clone())
-    };
+    let mut config = state.config.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = f(&mut config);
+    // An edit is visible to the user even when its immediate save fails.
     config.save(&state.path).map_err(|e| {
         format!(
             "{}: {e}",
@@ -752,7 +785,31 @@ mod tests {
     }
 
     fn set_db(state: &AppState, input: usize, db: f32) {
-        state.config.lock().unwrap().gains[input][0] = Gain { db, muted: false };
+        state.config.lock().unwrap().gains[input][0] = Gain { db, muted: false, channel: None };
+    }
+
+    #[test]
+    fn device_edit_keeps_new_cable_settings_and_matrix() {
+        let (state, rx, path) = app("device-draft");
+        // The Devices window is already open when its cable worker and the
+        // matrix produce newer values.
+        update_config(&state, |config| {
+            config.usb_cable = true;
+            config.usb_cables = 2;
+            config.gains[0][0].db = -8.0;
+            Ok(())
+        }).unwrap();
+        edit_device_config(&state, |config| {
+            config.inputs[0].label = "New label".into();
+            Ok(())
+        }).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Command::Reconfigure)));
+        let restored = Config::load(&path).unwrap().unwrap();
+        assert!(restored.usb_cable);
+        assert_eq!(restored.usb_cables, 2);
+        assert_eq!(restored.gains[0][0].db, -8.0);
+        assert_eq!(restored.inputs[0].label, "New label");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

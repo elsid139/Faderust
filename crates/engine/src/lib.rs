@@ -26,7 +26,7 @@ pub use engine::{
     OutputConfig, SlotState,
 };
 pub use fx::{FxSettings, InputFx};
-pub use matrix::MixMatrix;
+pub use matrix::{MixMatrix, RouteChannel};
 pub use meter::PeakMeter;
 
 /// Crate version, exposed for the app's about screen and logs.

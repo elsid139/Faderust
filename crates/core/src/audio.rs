@@ -73,6 +73,7 @@ pub enum Command {
     /// The gains in the config changed as a whole (preset loaded).
     ApplyGains,
     Reconfigure,
+    ReconfigureReport(Sender<UiState>),
     /// Releases an output by hand, or opens it again if it was released.
     ToggleRelease(usize),
     /// Shows the on-screen note for what a remote request just changed.
@@ -211,6 +212,12 @@ fn apply_gains(engine: &Engine<CpalBackend>, config: &Config) {
         for (o, g) in row.iter().enumerate() {
             engine.matrix.set_gain_db(i, o, g.db);
             engine.matrix.set_muted(i, o, g.muted);
+            let channel = match g.channel {
+                Some(crate::config::Channel::Left) => faderust_engine::RouteChannel::Left,
+                Some(crate::config::Channel::Right) => faderust_engine::RouteChannel::Right,
+                None => faderust_engine::RouteChannel::Stereo,
+            };
+            engine.matrix.set_route_channel(i, o, channel);
         }
     }
     for (i, input) in config.inputs.iter().enumerate() {
@@ -395,12 +402,19 @@ fn run(
                 pending.extend(rx.try_iter());
                 for cmd in pending {
                     match cmd {
-                        Command::Reconfigure => {
+                        cmd @ (Command::Reconfigure | Command::ReconfigureReport(_)) => {
                             // Drop the old engine first so devices are free.
                             watch.enter(DROPPING);
                             drop(engine.take());
                             watch.enter(BUILDING);
-                            engine = build(&snapshot_config(), skip.as_deref());
+                            let current = snapshot_config();
+                            engine = build(&current, skip.as_deref());
+                            if let Command::ReconfigureReport(reply) = cmd {
+                                if let Some(engine) = &mut engine {
+                                    by_hand.extend(engine.maintain());
+                                }
+                                let _ = reply.send(snapshot(&current, engine.as_ref()));
+                            }
                             last_maintain = None;
                             notices = Notices::default();
                             quiet = true;
@@ -665,10 +679,8 @@ fn run(
         }
 
         if dirty_since.is_some_and(|t| t.elapsed() >= SAVE_EVERY) {
-            // Write outside the lock: a slow disk (virus scanner, sync
-            // client) must not freeze the window, which reads the config.
-            let copy = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Err(e) = copy.save(&path) {
+            let current = config.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = current.save(&path) {
                 log::write(&format!("saving {}: {e}", path.display()));
             }
             dirty_since = None;
@@ -1346,6 +1358,7 @@ mod tests {
                 gains: vec![vec![Gain {
                     db: 0.0,
                     muted: false,
+                    channel: None,
                 }]],
                 lanes: vec![vec![UiLane::default()]],
             };
@@ -1383,6 +1396,7 @@ mod tests {
             let g = |on: bool| Gain {
                 db: if on { 0.0 } else { -120.0 },
                 muted: !on,
+                channel: None,
             };
             let mut state = UiState {
                 inputs: vec![
@@ -1444,6 +1458,7 @@ mod tests {
         config.gains = vec![vec![Gain {
             db: -6.0,
             muted: false,
+            channel: None,
         }]];
         let config = Mutex::new(config);
         let host = Rec::default();
@@ -1491,6 +1506,7 @@ mod tests {
             let g = Gain {
                 db: 0.0,
                 muted: false,
+                channel: None,
             };
             let mut state = UiState {
                 inputs: vec![ui_device(true, raw(t, 0), None)],
@@ -1510,7 +1526,7 @@ mod tests {
     #[test]
     fn input_meter_shows_the_level_after_the_strip_fader() {
         use super::UiLane;
-        let g = |db| Gain { db, muted: false };
+        let g = |db| Gain { db, muted: false, channel: None };
         let mut delay = LevelDelay::default();
         let mut state = UiState {
             inputs: vec![ui_device(true, -10.0, None)],
@@ -1532,7 +1548,7 @@ mod tests {
 
     #[test]
     fn strip_step_moves_the_outputs_it_plays_on_together() {
-        let g = |db, muted| Gain { db, muted };
+        let g = |db, muted| Gain { db, muted, channel: None };
         let mut row = [g(0.0, false), g(-6.0, false), g(-3.0, true)];
         strip_step(&mut row, -2.0);
         assert_eq!(row.map(|g| g.db), [-2.0, -8.0, -3.0]);

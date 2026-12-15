@@ -294,6 +294,8 @@ pub enum Dialog {
     Markup,
 }
 
+type ConfigEdit = Box<dyn Fn(&mut CoreConfig) + Send>;
+
 pub struct App {
     pub view: View,
     /// Compact mode: narrow strips, slim title bar, window sized to fit, on top.
@@ -405,7 +407,7 @@ pub struct App {
     pub devs: Devices,
     pub draft: Option<CoreConfig>,
     edit_at: Option<Instant>,
-    reshaped: bool,
+    draft_edits: Vec<ConfigEdit>,
     pub usb: Option<cable::Status>,
     pub usb_busy: bool,
     last_usb: Instant,
@@ -1485,32 +1487,30 @@ impl App {
         Ok(())
     }
 
-    /// Edits the copy of the configuration the devices dialog works on; it
-    /// is saved a moment after the last change.
-    fn draft_edit(&mut self, f: impl FnOnce(&mut CoreConfig)) {
-        if let Some(d) = &mut self.draft {
-            f(d);
+    /// Keep the visible draft and replay only its edits on the live config.
+    fn draft_edit(&mut self, edit: impl Fn(&mut CoreConfig) + Send + 'static) {
+        if let Some(draft) = &mut self.draft {
+            edit(draft);
+            self.draft_edits.push(Box::new(edit));
             self.edit_at = Some(Instant::now());
         }
     }
 
-    /// Saves the draft. Unless the lists were reshaped, the faders and
-    /// presets of the running configuration are newer than the copy.
     fn flush_draft(&mut self) {
-        let Some(mut next) = self.draft.clone() else {
-            return;
-        };
         self.edit_at = None;
-        if !self.reshaped {
-            let fresh = self.config();
-            if fresh.inputs.len() == next.inputs.len() && fresh.outputs.len() == next.outputs.len()
-            {
-                next.gains = fresh.gains;
-                next.presets = fresh.presets;
-            }
+        if self.draft_edits.is_empty() {
+            return;
         }
-        match faderust_core::save_config(next, &self.core) {
-            Ok(()) => self.reshaped = false,
+        match faderust_core::edit_device_config(&self.core, |config| {
+            for edit in &self.draft_edits {
+                edit(config);
+            }
+            Ok(())
+        }) {
+            Ok(()) => {
+                self.draft_edits.clear();
+                self.draft = Some(self.config());
+            }
             Err(e) => self.dialog_error = e,
         }
     }
@@ -1519,12 +1519,12 @@ impl App {
         if self.dialog == Some(Dialog::Settings) && d != Some(Dialog::Settings) {
             self.flush_draft();
             self.draft = None;
+            self.draft_edits.clear();
         }
         self.dialog = d;
         self.dialog_error.clear();
         if d == Some(Dialog::Settings) {
             self.draft = Some(self.config());
-            self.reshaped = false;
         }
         self.refresh_dialog()
     }
@@ -1808,7 +1808,7 @@ impl App {
             },
             draft: None,
             edit_at: None,
-            reshaped: false,
+            draft_edits: Vec::new(),
             usb: None,
             usb_busy: false,
             last_usb: Instant::now(),
@@ -1966,6 +1966,7 @@ impl App {
                         .unwrap_or(Gain {
                             db: 0.0,
                             muted: true,
+                            channel: None,
                         })
                 })
                 .collect();
@@ -2795,24 +2796,23 @@ impl App {
                     |r| Message::Loaded(Loaded::Done(Then::Nothing, r)),
                 ));
             }
-            Edit::InLabel(i, t) => self.draft_edit(|c| {
+            Edit::InLabel(i, t) => self.draft_edit(move |c| {
                 if let Some(x) = c.inputs.get_mut(i) {
-                    x.label = t;
+                    x.label = t.clone();
                 }
             }),
-            Edit::InDevice(i, d) => self.draft_edit(|c| {
+            Edit::InDevice(i, d) => self.draft_edit(move |c| {
                 if let Some(x) = c.inputs.get_mut(i) {
-                    x.device = d;
+                    x.device = d.clone();
                 }
             }),
             Edit::InAdd => {
                 let device = self.devs.inputs.first().map(|d| d.name.clone());
                 if let Some(device) = device {
-                    self.reshaped = true;
-                    self.draft_edit(|c| {
+                    self.draft_edit(move |c| {
                         c.inputs.push(InputEntry {
                             label: format!("Eingang {}", c.inputs.len() + 1),
-                            device,
+                            device: device.clone(),
                             fx: Default::default(),
                             duck: Default::default(),
                             muted: false,
@@ -2827,8 +2827,7 @@ impl App {
                 }
             }
             Edit::InRemove(i) => {
-                self.reshaped = true;
-                self.draft_edit(|c| {
+                self.draft_edit(move |c| {
                     if i < c.inputs.len() {
                         c.inputs.remove(i);
                         c.duck_after_remove(i);
@@ -2844,8 +2843,7 @@ impl App {
                 });
             }
             Edit::InMove(i, by) => {
-                self.reshaped = true;
-                self.draft_edit(|c| {
+                self.draft_edit(move |c| {
                     let j = i as isize + by;
                     if j >= 0 && (j as usize) < c.inputs.len() {
                         let j = j as usize;
@@ -2862,26 +2860,26 @@ impl App {
                     }
                 });
             }
-            Edit::OutLabel(o, t) => self.draft_edit(|c| {
+            Edit::OutLabel(o, t) => self.draft_edit(move |c| {
                 if let Some(x) = c.outputs.get_mut(o) {
-                    x.label = t;
+                    x.label = t.clone();
                 }
             }),
-            Edit::OutDevice(o, d) => self.draft_edit(|c| {
+            Edit::OutDevice(o, d) => self.draft_edit(move |c| {
                 if let Some(x) = c.outputs.get_mut(o) {
-                    x.device = d;
+                    x.device = d.clone();
                 }
             }),
             Edit::OutBuffer(o, t) => {
                 if t.len() <= 3 && t.chars().all(|c| c.is_ascii_digit()) {
-                    self.draft_edit(|c| {
+                    self.draft_edit(move |c| {
                         if let Some(x) = c.outputs.get_mut(o) {
                             x.buffer_ms = t.parse().unwrap_or(0);
                         }
                     });
                 }
             }
-            Edit::OutRelease(o, secs) => self.draft_edit(|c| {
+            Edit::OutRelease(o, secs) => self.draft_edit(move |c| {
                 if let Some(x) = c.outputs.get_mut(o) {
                     x.release_secs = secs;
                 }
@@ -2889,11 +2887,10 @@ impl App {
             Edit::OutAdd => {
                 let device = self.devs.outputs.first().map(|d| d.name.clone());
                 if let Some(device) = device {
-                    self.reshaped = true;
-                    self.draft_edit(|c| {
+                    self.draft_edit(move |c| {
                         c.outputs.push(faderust_core::config::OutputEntry {
                             label: format!("Ausgang {}", c.outputs.len() + 1),
-                            device,
+                            device: device.clone(),
                             buffer_ms: 60,
                             master: Default::default(),
                             release_secs: 30,
@@ -2911,14 +2908,13 @@ impl App {
             Edit::MicDefault(on) => self.mic_default = on,
             Edit::MicAdd => {
                 if let Some(cable) = self.mic_cable() {
-                    self.reshaped = true;
                     let recordings: Vec<String> =
                         self.devs.inputs.iter().map(|d| d.name.clone()).collect();
                     let counterpart = faderust_core::names::cable_counterpart(&cable, &recordings);
-                    self.draft_edit(|c| {
+                    self.draft_edit(move |c| {
                         c.outputs.push(faderust_core::config::OutputEntry {
                             label: i18n::tr("Programm-Mikro"),
-                            device: cable,
+                            device: cable.clone(),
                             buffer_ms: 30,
                             master: Default::default(),
                             release_secs: 30,
@@ -2956,8 +2952,7 @@ impl App {
                 }
             }
             Edit::OutRemove(o) => {
-                self.reshaped = true;
-                self.draft_edit(|c| {
+                self.draft_edit(move |c| {
                     if o < c.outputs.len() {
                         c.outputs.remove(o);
                         for row in c
@@ -2973,8 +2968,7 @@ impl App {
                 });
             }
             Edit::OutMove(o, by) => {
-                self.reshaped = true;
-                self.draft_edit(|c| {
+                self.draft_edit(move |c| {
                     let j = o as isize + by;
                     if j >= 0 && (j as usize) < c.outputs.len() {
                         let j = j as usize;
@@ -5455,6 +5449,10 @@ fn tray_icon() -> Option<shell::tray::Tray> {
 
 fn main() -> iced::Result {
     cpu::name_this_thread("faderust-gui");
+    // Affected systems can choose the renderer before iced initializes wgpu.
+    if std::env::args_os().any(|arg| arg == "--software-rendering") {
+        std::env::set_var("ICED_BACKEND", "tiny-skia");
+    }
     // A second start only brings the running window to the front.
     match shell::single_instance() {
         Ok(rx) => *INSTANCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx),
