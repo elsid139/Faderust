@@ -404,6 +404,9 @@ fn run(
                             let current = snapshot_config();
                             engine = build(&current, skip.as_deref());
                             if let Command::ReconfigureReport(reply) = cmd {
+                                if let Some(engine) = &mut engine {
+                                    by_hand.extend(engine.maintain());
+                                }
                                 let _ = reply.send(snapshot(&current, engine.as_ref()));
                             }
                             last_maintain = None;

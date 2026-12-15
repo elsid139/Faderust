@@ -623,7 +623,7 @@ fn set_bindings(state: &AppState, inputs: &[Binding], outputs: &[Binding]) -> Re
     for (bindings, slots) in [(inputs, &snapshot.inputs), (outputs, &snapshot.outputs)] {
         for binding in bindings {
             let open = slots.get(binding.slot).is_some_and(|slot| {
-                slot.device == binding.device_id && slot.connected
+                slot.device == binding.device_id && (slot.connected || binding.device_id.is_empty())
             });
             if !open {
                 return Err(format!("Could not open audio device at mixer slot {}", binding.slot + 1));
@@ -644,7 +644,7 @@ fn bind_slots<'a>(
         if !seen.insert(binding.slot) {
             return Err(format!("Mixer slot {} was specified twice", binding.slot + 1));
         }
-        if !devices.iter().any(|device| device.id == binding.device_id) {
+        if !binding.device_id.is_empty() && !devices.iter().any(|device| device.id == binding.device_id) {
             return Err("The requested audio device is unavailable".into());
         }
         let slot = slots.get_mut(binding.slot)

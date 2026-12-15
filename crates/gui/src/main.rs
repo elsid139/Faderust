@@ -5448,6 +5448,10 @@ fn tray_icon() -> Option<shell::tray::Tray> {
 
 fn main() -> iced::Result {
     cpu::name_this_thread("faderust-gui");
+    // Affected systems can choose the renderer before iced initializes wgpu.
+    if std::env::args_os().any(|arg| arg == "--software-rendering") {
+        std::env::set_var("ICED_BACKEND", "tiny-skia");
+    }
     // A second start only brings the running window to the front.
     match shell::single_instance() {
         Ok(rx) => *INSTANCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx),
