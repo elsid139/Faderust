@@ -357,33 +357,49 @@ pub fn plugin_status(bundled: Option<String>, link: remote::Link) -> StreamDeckS
     }
 }
 
+/// Apply an edit on the latest configuration while serializing disk writes.
+pub fn edit_device_config(
+    state: &AppState,
+    edit: impl FnOnce(&mut Config) -> Result<(), String>,
+) -> Result<(), String> {
+    update_config(state, edit)?;
+    send(state, Command::Reconfigure)
+}
+
+pub(crate) fn update_config(
+    state: &AppState,
+    edit: impl FnOnce(&mut Config) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut current = state.config.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = current.clone();
+    edit(&mut next)?;
+    let next = next.normalized();
+    if *current != next {
+        next.save(&state.path).map_err(|e| {
+            format!(
+                "{}: {e}",
+                faderust_engine::lang::tr("Konfiguration nicht gespeichert", "Configuration not saved")
+            )
+        })?;
+        *current = next;
+    }
+    Ok(())
+}
+
 /// Replaces the configuration (after normalising) and tells the engine.
 pub fn save_config(config: Config, state: &AppState) -> Result<(), String> {
-    let config = config.normalized();
-    config.save(&state.path).map_err(|e| {
-        format!(
-            "{}: {e}",
-            faderust_engine::lang::tr("Konfiguration nicht gespeichert", "Configuration not saved")
-        )
-    })?;
-    *state.config.lock().unwrap_or_else(|e| e.into_inner()) = config;
-    send(state, Command::Reconfigure)
+    edit_device_config(state, |current| {
+        *current = config;
+        Ok(())
+    })
 }
 
 /// Edits the presets and writes the file right away.
 pub fn edit_presets(state: &AppState, f: impl FnOnce(&mut Config) -> bool) -> Result<bool, String> {
-    // Edit under the lock, write the copy outside it: a slow disk must not
-    // freeze the window.
-    let (changed, config) = {
-        let mut config = state.config.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = f(&mut config);
-        (changed, config.clone())
-    };
-    config.save(&state.path).map_err(|e| {
-        format!(
-            "{}: {e}",
-            faderust_engine::lang::tr("Konfiguration nicht gespeichert", "Configuration not saved")
-        )
+    let mut changed = false;
+    update_config(state, |config| {
+        changed = f(config);
+        Ok(())
     })?;
     Ok(changed)
 }

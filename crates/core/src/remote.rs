@@ -37,6 +37,13 @@ const DEVICES_EVERY: Duration = Duration::from_secs(2);
 const ICONS_EVERY: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct Binding {
+    slot: usize,
+    device_id: String,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Request {
     SetGain {
@@ -88,6 +95,15 @@ enum Request {
         id: String,
         #[serde(default)]
         communications: bool,
+    },
+    GetMixerDevices,
+    SetDeviceBindings {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        #[serde(default)]
+        inputs: Vec<Binding>,
+        #[serde(default)]
+        outputs: Vec<Binding>,
     },
     /// First message of every client: plugin version and the token from
     /// `remote.token`, which only programs of this Windows user can read.
@@ -204,6 +220,8 @@ struct State {
     /// takes one, `null` for devices.
     input_apps: Vec<Option<String>>,
     outputs: Vec<String>,
+    input_devices: Vec<String>,
+    output_devices: Vec<String>,
     /// `gains[input][output]`.
     gains: Vec<Vec<Gain>>,
     /// Mute of each whole input.
@@ -231,6 +249,8 @@ impl State {
                 .outputs
                 .iter()
                 .eq(config.outputs.iter().map(|o| &o.label))
+            && self.input_devices.iter().eq(config.inputs.iter().map(|i| &i.device))
+            && self.output_devices.iter().eq(config.outputs.iter().map(|o| &o.device))
             && self.gains == config.gains
             && self
                 .input_muted
@@ -262,6 +282,8 @@ impl State {
                 .map(|i| program_of(&i.device).map(str::to_string))
                 .collect(),
             outputs: config.outputs.iter().map(|o| o.label.clone()).collect(),
+            input_devices: config.inputs.iter().map(|i| i.device.clone()).collect(),
+            output_devices: config.outputs.iter().map(|o| o.device.clone()).collect(),
             gains: config.gains.clone(),
             input_muted: config.inputs.iter().map(|i| i.muted).collect(),
             masters: config.outputs.iter().map(|o| o.master).collect(),
@@ -323,6 +345,13 @@ enum Push<'a> {
     State(&'a State),
     Icons { icons: &'a Icons },
     Devices(&'a crate::WindowsAudio),
+    MixerDevices(&'a crate::Devices),
+    DeviceBindingsResult {
+        #[serde(rename = "requestId")]
+        request_id: &'a str,
+        applied: bool,
+        error: Option<String>,
+    },
     Error { message: String },
 }
 
@@ -391,6 +420,25 @@ fn serve(state: &AppState, stream: TcpStream) -> Result<(), Box<dyn std::error::
                     }
                     continue;
                 }
+                let request = match request {
+                    Ok(Request::GetMixerDevices) => {
+                        match crate::get_devices() {
+                            Ok(devices) => send(&mut ws, &Push::MixerDevices(&devices))?,
+                            Err(message) => send(&mut ws, &Push::Error { message })?,
+                        }
+                        continue;
+                    }
+                    Ok(Request::SetDeviceBindings { request_id, inputs, outputs }) => {
+                        let result = set_bindings(state, &inputs, &outputs);
+                        send(&mut ws, &Push::DeviceBindingsResult {
+                            request_id: &request_id,
+                            applied: result.is_ok(),
+                            error: result.err(),
+                        })?;
+                        continue;
+                    }
+                    other => other,
+                };
                 let result = request
                     .map_err(|e| format!("Unbekannte Anfrage: {e}"))
                     .and_then(|req| handle(state, req));
@@ -540,6 +588,9 @@ fn handle(state: &AppState, req: Request) -> Result<bool, String> {
             );
             return Ok(true);
         }
+        Request::GetMixerDevices | Request::SetDeviceBindings { .. } => {
+            return Err("Unexpected mixer request".into());
+        }
         Request::Hello { plugin, .. } => {
             state
                 .streamdeck
@@ -554,6 +605,53 @@ fn handle(state: &AppState, req: Request) -> Result<bool, String> {
         let _ = crate::send(state, Command::Osd(note));
     }
     Ok(false)
+}
+
+fn set_bindings(state: &AppState, inputs: &[Binding], outputs: &[Binding]) -> Result<(), String> {
+    if inputs.is_empty() && outputs.is_empty() {
+        return Err("No mixer bindings requested".into());
+    }
+    let devices = crate::get_devices()?;
+    crate::state::update_config(state, |config| {
+        bind_slots(inputs, &devices.inputs, config.inputs.iter_mut().map(|i| &mut i.device))?;
+        bind_slots(outputs, &devices.outputs, config.outputs.iter_mut().map(|o| &mut o.device))
+    })?;
+    let (send, receive) = std::sync::mpsc::channel();
+    crate::send(state, Command::ReconfigureReport(send))?;
+    let snapshot = receive.recv_timeout(Duration::from_secs(10))
+        .map_err(|_| "The audio engine did not confirm the new devices".to_string())?;
+    for (bindings, slots) in [(inputs, &snapshot.inputs), (outputs, &snapshot.outputs)] {
+        for binding in bindings {
+            let open = slots.get(binding.slot).is_some_and(|slot| {
+                slot.device == binding.device_id && slot.connected
+            });
+            if !open {
+                return Err(format!("Could not open audio device at mixer slot {}", binding.slot + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bind_slots<'a>(
+    bindings: &[Binding],
+    devices: &[crate::Device],
+    slots: impl Iterator<Item = &'a mut String>,
+) -> Result<(), String> {
+    let mut slots: Vec<_> = slots.collect();
+    let mut seen = std::collections::BTreeSet::new();
+    for binding in bindings {
+        if !seen.insert(binding.slot) {
+            return Err(format!("Mixer slot {} was specified twice", binding.slot + 1));
+        }
+        if !devices.iter().any(|device| device.id == binding.device_id) {
+            return Err("The requested audio device is unavailable".into());
+        }
+        let slot = slots.get_mut(binding.slot)
+            .ok_or_else(|| format!("Mixer slot {} does not exist", binding.slot + 1))?;
+        **slot = binding.device_id.clone();
+    }
+    Ok(())
 }
 
 fn send(ws: &mut WebSocket<TcpStream>, push: &Push) -> Result<(), Box<dyn std::error::Error>> {

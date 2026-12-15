@@ -73,6 +73,7 @@ pub enum Command {
     /// The gains in the config changed as a whole (preset loaded).
     ApplyGains,
     Reconfigure,
+    ReconfigureReport(Sender<UiState>),
     /// Releases an output by hand, or opens it again if it was released.
     ToggleRelease(usize),
     /// Shows the on-screen note for what a remote request just changed.
@@ -395,12 +396,16 @@ fn run(
                 pending.extend(rx.try_iter());
                 for cmd in pending {
                     match cmd {
-                        Command::Reconfigure => {
+                        cmd @ (Command::Reconfigure | Command::ReconfigureReport(_)) => {
                             // Drop the old engine first so devices are free.
                             watch.enter(DROPPING);
                             drop(engine.take());
                             watch.enter(BUILDING);
-                            engine = build(&snapshot_config(), skip.as_deref());
+                            let current = snapshot_config();
+                            engine = build(&current, skip.as_deref());
+                            if let Command::ReconfigureReport(reply) = cmd {
+                                let _ = reply.send(snapshot(&current, engine.as_ref()));
+                            }
                             last_maintain = None;
                             notices = Notices::default();
                             quiet = true;
@@ -665,10 +670,8 @@ fn run(
         }
 
         if dirty_since.is_some_and(|t| t.elapsed() >= SAVE_EVERY) {
-            // Write outside the lock: a slow disk (virus scanner, sync
-            // client) must not freeze the window, which reads the config.
-            let copy = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Err(e) = copy.save(&path) {
+            let current = config.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = current.save(&path) {
                 log::write(&format!("saving {}: {e}", path.display()));
             }
             dirty_since = None;
