@@ -104,6 +104,10 @@ enum Request {
         communications: bool,
     },
     GetMixerDevices,
+    PrepareTranslationCables {
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
     SetRoutes {
         #[serde(rename = "requestId")]
         request_id: String,
@@ -446,6 +450,15 @@ fn serve(state: &AppState, stream: TcpStream) -> Result<(), Box<dyn std::error::
                         }
                         continue;
                     }
+                    Ok(Request::PrepareTranslationCables { request_id }) => {
+                        let result = prepare_translation_cables(state);
+                        send(&mut ws, &Push::RoutesResult {
+                            request_id: &request_id,
+                            applied: result.is_ok(),
+                            error: result.err(),
+                        })?;
+                        continue;
+                    }
                     Ok(Request::SetRoutes { request_id, routes }) => {
                         let result = set_routes(state, routes);
                         send(&mut ws, &Push::RoutesResult {
@@ -615,7 +628,7 @@ fn handle(state: &AppState, req: Request) -> Result<bool, String> {
             );
             return Ok(true);
         }
-        Request::GetMixerDevices | Request::SetDeviceBindings { .. } | Request::SetRoutes { .. } => {
+        Request::GetMixerDevices | Request::PrepareTranslationCables { .. } | Request::SetDeviceBindings { .. } | Request::SetRoutes { .. } => {
             return Err("Unexpected mixer request".into());
         }
         Request::Hello { plugin, .. } => {
@@ -632,6 +645,64 @@ fn handle(state: &AppState, req: Request) -> Result<bool, String> {
         let _ = crate::send(state, Command::Osd(note));
     }
     Ok(false)
+}
+
+fn prepare_translation_cables(state: &AppState) -> Result<(), String> {
+    use crate::config::{InputEntry, OutputEntry};
+
+    if !crate::cable::status(4).installed {
+        return Err("Set up the four Faderust virtual cables in Devices first".into());
+    }
+    crate::set_usb_cable_count(4, state)?;
+    crate::set_usb_cable(true, state)?;
+    let started = Instant::now();
+    let (inputs, outputs) = loop {
+        let devices = crate::get_devices()?;
+        let inputs = [1, 3].map(|number| cable_device(&devices.inputs, number).cloned());
+        let outputs = [2, 4].map(|number| cable_device(&devices.outputs, number).cloned());
+        if let ([Some(first), Some(third)], [Some(second), Some(fourth)]) = (inputs, outputs) {
+            break ([first, third], [second, fourth]);
+        }
+        if started.elapsed() >= Duration::from_secs(24) {
+            return Err("Windows did not attach all four Faderust cables".into());
+        }
+        thread::sleep(Duration::from_millis(400));
+    };
+    crate::edit_device_config(state, |config| {
+        let muted = Gain { muted: true, ..Gain::default() };
+        for device in inputs {
+            if config.inputs.iter().any(|input| input.device == device.id || input.device == device.name) {
+                continue;
+            }
+            config.inputs.push(InputEntry {
+                device: device.id, label: device.name, fx: Default::default(), duck: Default::default(), muted: false,
+            });
+            config.gains.push(vec![muted; config.outputs.len()]);
+            for preset in &mut config.presets {
+                preset.gains.push(vec![muted; config.outputs.len()]);
+            }
+        }
+        for device in outputs {
+            if config.outputs.iter().any(|output| output.device == device.id || output.device == device.name) {
+                continue;
+            }
+            config.outputs.push(OutputEntry {
+                device: device.id, label: device.name, buffer_ms: 40, master: Default::default(), release_secs: 0,
+            });
+            for row in config.gains.iter_mut().chain(config.presets.iter_mut().flat_map(|preset| &mut preset.gains)) {
+                row.push(muted);
+            }
+        }
+        Ok(())
+    })
+}
+
+fn cable_device(devices: &[crate::Device], number: u8) -> Option<&crate::Device> {
+    let numbered = format!("faderust cable {number}");
+    devices.iter().find(|device| {
+        crate::names::own_cable(&device.name)
+            .is_some_and(|tag| tag == numbered || (number == 1 && tag == "faderust cable"))
+    })
 }
 
 fn set_routes(state: &AppState, routes: Vec<Route>) -> Result<(), String> {
