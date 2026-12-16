@@ -3,10 +3,7 @@
 
 /// Which Faderust USB cable a device name belongs to ("faderust cable 2"), if any.
 pub fn own_cable(name: &str) -> Option<String> {
-    let n = name.to_lowercase();
-    let start = n.rfind("(faderust cable")?;
-    let end = n[start..].find(')')? + start;
-    Some(n[start + 1..end].to_string())
+    faderust_engine::apps::own_cable(name)
 }
 
 /// One of Faderust's own virtual cables, by name.
@@ -49,6 +46,9 @@ pub fn device_label(name: &str) -> String {
     let Some(own) = own_cable(name) else {
         return name.to_string();
     };
+    if own.starts_with("soundlane virtual ") {
+        return name.to_string();
+    }
     let digits: String = own
         .chars()
         .rev()

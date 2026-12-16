@@ -74,6 +74,7 @@ pub enum Command {
     ApplyGains,
     Reconfigure,
     ReconfigureReport(Sender<UiState>),
+    PhysicalConnections(Sender<(bool, bool)>),
     /// Releases an output by hand, or opens it again if it was released.
     ToggleRelease(usize),
     /// Shows the on-screen note for what a remote request just changed.
@@ -418,6 +419,11 @@ fn run(
                             last_maintain = None;
                             notices = Notices::default();
                             quiet = true;
+                        }
+                        Command::PhysicalConnections(reply) => {
+                            let input = engine.as_ref().and_then(|e| e.inputs().first()).is_some_and(|slot| slot.device.is_some());
+                            let output = engine.as_ref().and_then(|e| e.outputs().first()).is_some_and(|slot| slot.device.is_some());
+                            let _ = reply.send((input, output));
                         }
                         Command::ToggleRelease(o) => {
                             if let Some(e) = &mut engine {

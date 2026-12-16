@@ -19,6 +19,13 @@ pub const EP_REC: u32 = 2;
 /// Windows shows this in the device names ("Speakers (Faderust Cable)").
 pub const PRODUCT_NAME: &str = "Faderust Cable";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CableBrand {
+    #[default]
+    Faderust,
+    Soundlane,
+}
+
 /// Most cables one server offers.
 pub const MAX_CABLES: usize = 4;
 
@@ -36,7 +43,15 @@ const PRODUCT: u16 = 0x0001;
 
 /// The strings of cable `cable`; the serial number tells Windows the cables
 /// apart.
-fn string_table(index: u8, cable: usize) -> Option<String> {
+fn string_table(index: u8, cable: usize, brand: CableBrand) -> Option<String> {
+    if brand == CableBrand::Soundlane {
+        match index {
+            1 => return Some("Soundlane".to_string()),
+            2 => return Some(format!("Soundlane Virtual {}", cable + 1)),
+            3 => return Some(format!("SL{:04}", cable + 1)),
+            _ => (),
+        }
+    }
     match index {
         1 => Some("Faderust".to_string()),
         2 => Some(product_name(cable)),
@@ -106,11 +121,11 @@ pub fn configuration_descriptor() -> Vec<u8> {
     d
 }
 
-fn string_descriptor(index: u8, cable: usize) -> Option<Vec<u8>> {
+fn string_descriptor(index: u8, cable: usize, brand: CableBrand) -> Option<Vec<u8>> {
     if index == 0 {
         return Some(vec![4, 3, 0x09, 0x04]);
     }
-    let text = string_table(index, cable)?;
+    let text = string_table(index, cable, brand)?;
     let units: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let mut d = vec![(2 + units.len()) as u8, 3];
     d.extend(units);
@@ -151,6 +166,7 @@ pub enum Control {
 pub struct State {
     /// Which cable this is (from 0), for its strings.
     pub cable: usize,
+    pub brand: CableBrand,
     pub configuration: u8,
     pub alt: [u8; 3],
 }
@@ -184,7 +200,7 @@ impl State {
                 match (kind, number) {
                     (1, 0) => truncated(device_descriptor()),
                     (2, 0) => truncated(configuration_descriptor()),
-                    (3, n) => string_descriptor(n, self.cable).map_or(Control::Stall, truncated),
+                    (3, n) => string_descriptor(n, self.cable, self.brand).map_or(Control::Stall, truncated),
                     _ => Control::Stall,
                 }
             }
@@ -303,7 +319,7 @@ mod tests {
 
     #[test]
     fn string_descriptors_are_utf16() {
-        let Some(d) = string_descriptor(2, 0) else {
+        let Some(d) = string_descriptor(2, 0, CableBrand::Faderust) else {
             panic!("missing");
         };
         assert_eq!(d[0] as usize, d.len());
@@ -321,8 +337,10 @@ mod tests {
                 .collect();
             String::from_utf16(&units).unwrap()
         };
-        assert_eq!(text(string_descriptor(2, 2).unwrap()), "Faderust Cable 3");
-        assert_eq!(text(string_descriptor(3, 0).unwrap()), "0001");
-        assert_eq!(text(string_descriptor(3, 3).unwrap()), "0004");
+        assert_eq!(text(string_descriptor(2, 2, CableBrand::Faderust).unwrap()), "Faderust Cable 3");
+        assert_eq!(text(string_descriptor(3, 0, CableBrand::Faderust).unwrap()), "0001");
+        assert_eq!(text(string_descriptor(3, 3, CableBrand::Faderust).unwrap()), "0004");
+        assert_eq!(text(string_descriptor(2, 0, CableBrand::Soundlane).unwrap()), "Soundlane Virtual 1");
+        assert_eq!(text(string_descriptor(3, 3, CableBrand::Soundlane).unwrap()), "SL0004");
     }
 }

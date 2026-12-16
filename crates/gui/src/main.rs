@@ -31,7 +31,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use faderust_core::audio::{Command, Notice, UiState};
@@ -937,6 +937,9 @@ impl App {
 
     /// `test`: also look for a test build (only the test builds' own button).
     fn check_update(&mut self, manual: bool, test: bool) -> Task<Message> {
+        if SOUNDLANE_MANAGER_DIR.get().is_some() {
+            return Task::none();
+        }
         if self.checking || self.updating {
             return Task::none();
         }
@@ -1421,7 +1424,11 @@ impl App {
     fn load_usb(&self) -> Task<Message> {
         let core = Arc::clone(&self.core);
         blocking(
-            move || faderust_core::get_usb_cable(&core),
+            move || if SOUNDLANE_MANAGER_DIR.get().is_some() {
+                cable::managed_status()
+            } else {
+                faderust_core::get_usb_cable(&core)
+            },
             |s| Message::Loaded(Loaded::Usb(s)),
         )
     }
@@ -1700,23 +1707,26 @@ impl App {
         cpu::start();
         let minimized = std::env::args().any(|a| a == shell::MINIMIZED_ARG);
         let visible: shell::Visible = Arc::new(AtomicBool::new(!minimized));
-        let dir = config_dir();
-        {
+        let managed = SOUNDLANE_MANAGER_DIR.get();
+        let dir = managed.cloned().unwrap_or_else(config_dir);
+        if managed.is_none() {
             // After an update that paused the playback: play it again.
             let dir = dir.clone();
             let _ = std::thread::Builder::new()
                 .name("faderust-media-resume".into())
                 .spawn(move || media::resume(&dir));
         }
-        let core = faderust_core::start(
-            Arc::new(GuiHost {
-                notices: Arc::clone(&notices),
-                visible: Arc::clone(&visible),
-            }),
-            &dir,
-        );
-        // No settings file yet: the first start, so show the first steps.
-        let first_start = !shell::prefs_path(&dir).exists();
+        let host = Arc::new(GuiHost {
+            notices: Arc::clone(&notices),
+            visible: Arc::clone(&visible),
+        });
+        let core = if managed.is_some() {
+            faderust_core::start_soundlane(host, &dir)
+        } else {
+            faderust_core::start(host, &dir)
+        };
+        // Soundlane already owns the setup in diagnostic mode.
+        let first_start = managed.is_none() && !shell::prefs_path(&dir).exists();
         let prefs = shell::load_prefs(&dir);
         faderust_core::net::pair::load(
             prefs
@@ -1821,7 +1831,7 @@ impl App {
             ),
             logo: image::Handle::from_bytes(LOGO),
             #[cfg(windows)]
-            tray: tray_icon(),
+            tray: if managed.is_none() { tray_icon() } else { None },
             update: None,
             updating: false,
             prefetching: false,
@@ -2598,7 +2608,7 @@ impl App {
                     None => now.duration_since(self.started) > Duration::from_secs(3),
                     Some(t) => t.elapsed() > every,
                 };
-                if due && !self.checking && self.shot.is_none() {
+                if due && !self.checking && self.shot.is_none() && SOUNDLANE_MANAGER_DIR.get().is_none() {
                     let t = self.check_update(false, test);
                     self.jobs.push(t);
                 }
@@ -2772,6 +2782,12 @@ impl App {
     }
 
     fn edit(&mut self, e: Edit) {
+        if SOUNDLANE_MANAGER_DIR.get().is_some() && matches!(&e, Edit::UsbSetup
+            | Edit::UsbEnable(_) | Edit::UsbCount(_) | Edit::UsbRemove | Edit::UsbRepair | Edit::Autostart(_))
+        {
+            self.say("info", "Manage virtual cables and startup in Soundlane.".into());
+            return;
+        }
         match e {
             Edit::DuckTrigger(i, t) => self.set_duck(i, |d| d.trigger = t),
             Edit::DuckThreshold(i, v) => self.set_duck(i, |d| d.threshold_db = v),
@@ -5523,6 +5539,25 @@ fn theme(_: &App) -> Theme {
     )
 }
 
+static SOUNDLANE_MANAGER_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+#[cfg(windows)]
+fn manager_input() -> Receiver<()> {
+    use std::io::BufRead;
+    let (show, requests) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            if line == "show" {
+                let _ = show.send(());
+            }
+        }
+        cable::stop();
+        faderust_core::apps::capture::clean_exit();
+        std::process::exit(0);
+    });
+    requests
+}
+
 /// Set by `main` when this is the running instance.
 static INSTANCE: Mutex<Option<Receiver<()>>> = Mutex::new(None);
 
@@ -5544,8 +5579,20 @@ fn main() -> iced::Result {
     if std::env::args_os().any(|arg| arg == "--software-rendering") {
         std::env::set_var("ICED_BACKEND", "tiny-skia");
     }
-    // A second start only brings the running window to the front.
-    match shell::single_instance() {
+    #[cfg(windows)]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().is_some_and(|arg| arg == "--soundlane-manager") {
+            let Some(directory) = args.next() else { return Ok(()) };
+            let _ = SOUNDLANE_MANAGER_DIR.set(PathBuf::from(directory));
+        }
+    }
+    // A conventional second launch only brings the conventional mixer to the front.
+    #[cfg(windows)]
+    let instance = if SOUNDLANE_MANAGER_DIR.get().is_some() { Ok(manager_input()) } else { shell::single_instance() };
+    #[cfg(not(windows))]
+    let instance = shell::single_instance();
+    match instance {
         Ok(rx) => *INSTANCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx),
         Err(()) => return Ok(()),
     }

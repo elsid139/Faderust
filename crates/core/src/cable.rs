@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use faderust_usbcable::device::MAX_CABLES;
+use faderust_usbcable::device::{CableBrand, MAX_CABLES};
 use faderust_usbcable::server::{Server, Stopper, DEFAULT_PORT};
 use serde::Serialize;
 
@@ -17,7 +17,10 @@ use crate::log;
 
 /// Name of the scheduled task that attaches cable `cable` (counted from 0).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn task_name(cable: usize) -> String {
+fn task_name(cable: usize, brand: CableBrand) -> String {
+    if brand == CableBrand::Soundlane {
+        return format!("Soundlane Virtual {}", cable + 1);
+    }
     match cable {
         0 => "Faderust Cable".to_string(),
         n => format!("Faderust Cable {}", n + 1),
@@ -30,9 +33,9 @@ const INSTALLED_FOR: Duration = Duration::from_secs(30);
 const REATTACH_EVERY: Duration = Duration::from_secs(10);
 
 /// The server's stopper and the number of cables it offers.
-static RUNNING: Mutex<Option<(Stopper, usize)>> = Mutex::new(None);
+static RUNNING: Mutex<Option<(Stopper, CableBrand)>> = Mutex::new(None);
 /// Last answer of [`installed`]: when, for how many cables, and the result.
-static INSTALLED: Mutex<Option<(Instant, usize, bool)>> = Mutex::new(None);
+static INSTALLED: Mutex<Option<(Instant, usize, CableBrand, bool)>> = Mutex::new(None);
 /// Number of the server run that is current; a watcher of an older one ends.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -57,13 +60,19 @@ pub fn clamp_count(count: u8) -> usize {
 }
 
 pub fn status(configured: u8) -> Status {
+    status_for(clamp_count(configured), CableBrand::Faderust)
+}
+
+pub fn managed_status() -> Status {
+    status_for(0, CableBrand::Soundlane)
+}
+
+fn status_for(configured: usize, brand: CableBrand) -> Status {
     let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let count = running
-        .as_ref()
-        .map_or(clamp_count(configured), |(_, n)| *n);
+    let count = running.as_ref().map_or(configured, |(s, _)| s.count());
     Status {
         supported: cfg!(windows),
-        installed: installed(count),
+        installed: count != 0 && installed(count, brand),
         running: running.is_some(),
         count,
         attached: (0..count)
@@ -74,10 +83,10 @@ pub fn status(configured: u8) -> Status {
 
 /// Binds the server's port; a server that was stopped a moment ago may
 /// still hold it.
-fn bind(count: usize) -> Result<Server, String> {
+fn bind(count: usize, brand: CableBrand) -> Result<Server, String> {
     let mut last = None;
     for _ in 0..10 {
-        match Server::bind_cables(DEFAULT_PORT, count) {
+        match Server::bind_with_brand(DEFAULT_PORT, count, brand) {
             Ok(server) => return Ok(server),
             Err(e) => last = Some(e),
         }
@@ -140,15 +149,26 @@ fn report_gaps(generation: u64, rings: &[std::sync::Arc<faderust_usbcable::ring:
 /// Starts the server for `count` cables (and its attach watcher) unless it
 /// runs.
 pub fn start(count: usize) -> Result<(), String> {
+    start_for(count, CableBrand::Faderust)
+}
+
+pub fn start_managed(count: usize) -> Result<(), String> {
+    start_for(count, CableBrand::Soundlane)
+}
+
+fn start_for(count: usize, brand: CableBrand) -> Result<(), String> {
     let count = count.clamp(1, MAX_CABLES);
     let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-    if running.is_some() {
+    if let Some((server, existing_brand)) = running.as_ref() {
+        if *existing_brand != brand {
+            return Err("The virtual audio service is already in use".into());
+        }
+        server.resize(count);
         return Ok(());
     }
-    let server = bind(count)?;
+    let server = bind(count, brand)?;
     let stopper = server.stopper();
-    let rings: Vec<_> = (0..count).map(|cable| server.ring(cable)).collect();
-    *running = Some((stopper.clone(), count));
+    let rings: Vec<_> = (0..MAX_CABLES).map(|cable| server.ring(cable)).collect();
     log::write(&format!("USB-Kabel gestartet ({count})"));
     std::thread::Builder::new()
         .name("faderust-usbcable".into())
@@ -158,6 +178,7 @@ pub fn start(count: usize) -> Result<(), String> {
             }
         })
         .map_err(|e| e.to_string())?;
+    *running = Some((stopper.clone(), brand));
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::Builder::new()
         .name("faderust-usbcable-stats".into())
@@ -169,13 +190,8 @@ pub fn start(count: usize) -> Result<(), String> {
             // Attaches now, and again whenever the host dropped a cable
             // (sleep, a restart of the audio service).
             while GENERATION.load(Ordering::SeqCst) == generation {
-                if installed(count) {
-                    for cable in 0..count {
-                        if !stopper.attached(cable) {
-                            attach(cable);
-                        }
-                    }
-                }
+                attach_missing(&stopper, brand);
+
                 std::thread::sleep(REATTACH_EVERY);
             }
         })
@@ -198,7 +214,7 @@ mod sys {
     use std::path::PathBuf;
     use std::process::Command;
 
-    use super::{task_name, MAX_CABLES};
+    use super::{task_name, CableBrand, MAX_CABLES};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -248,20 +264,20 @@ mod sys {
     }
 
     /// usbip-win2 is installed and the tasks of the first `count` cables exist.
-    pub fn installed(count: usize) -> bool {
+    pub fn installed(count: usize, brand: CableBrand) -> bool {
         usbip().exists()
-            && !entry_visible()
+            && (brand == CableBrand::Soundlane || !entry_visible())
             && (0..count.min(MAX_CABLES)).all(|i| {
                 hidden("schtasks")
-                    .args(["/query", "/tn", &task_name(i)])
+                    .args(["/query", "/tn", &task_name(i, brand)])
                     .output()
                     .is_ok_and(|o| o.status.success())
             })
     }
 
-    pub fn attach(cable: usize) {
+    pub fn attach(cable: usize, brand: CableBrand) {
         let _ = hidden("schtasks")
-            .args(["/run", "/tn", &task_name(cable)])
+            .args(["/run", "/tn", &task_name(cable, brand)])
             .output();
     }
 
@@ -269,14 +285,24 @@ mod sys {
     /// Runs elevated; writes what went wrong to `result.txt` next to it.
     const SCRIPT: &str = include_str!("cable-setup.ps1");
 
+    const MANAGED_SCRIPT: &str = include_str!("soundlane-cable.ps1");
+
     pub fn run_script(action: &str) -> Result<(), String> {
-        let dir = std::env::temp_dir().join("faderust-cable-setup");
+        launch_script("faderust-cable-setup", SCRIPT, action, MAX_CABLES)
+    }
+
+    pub fn run_managed_script(action: &str, count: usize) -> Result<(), String> {
+        launch_script("soundlane-cable-setup", MANAGED_SCRIPT, action, count)
+    }
+
+    fn launch_script(name: &str, source: &str, action: &str, count: usize) -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let script = dir.join("setup.ps1");
         // Windows PowerShell 5 reads a file without byte order mark as ANSI.
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
-        bytes.extend_from_slice(SCRIPT.as_bytes());
+        bytes.extend_from_slice(source.as_bytes());
         std::fs::write(&script, bytes).map_err(|e| e.to_string())?;
         let user = format!(
             "{}\\{}",
@@ -290,17 +316,18 @@ mod sys {
              exit $p.ExitCode",
             quote(&script.to_string_lossy()),
             quote(&user),
-            MAX_CABLES,
+            count,
             quote(action)
         );
         let output = hidden("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &command])
             .output()
             .map_err(|e| e.to_string())?;
+        let why = std::fs::read_to_string(dir.join("result.txt")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
         if output.status.success() {
             return Ok(());
         }
-        let why = std::fs::read_to_string(dir.join("result.txt")).unwrap_or_default();
         Err(if why.trim().is_empty() {
             // Declining the administrator prompt ends up here.
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -313,10 +340,16 @@ mod sys {
 
 #[cfg(not(windows))]
 mod sys {
-    pub fn installed(_count: usize) -> bool {
+    use super::CableBrand;
+
+    pub fn installed(_count: usize, _brand: CableBrand) -> bool {
         false
     }
-    pub fn attach(_cable: usize) {}
+    pub fn attach(_cable: usize, _brand: CableBrand) {}
+
+    pub fn run_managed_script(_action: &str, _count: usize) -> Result<(), String> {
+        Err("Virtual audio cables are only available on Windows".into())
+    }
     pub fn run_script(_action: &str) -> Result<(), String> {
         Err(faderust_engine::lang::tr(
             "Das USB-Kabel gibt es nur unter Windows.",
@@ -327,20 +360,57 @@ mod sys {
 
 /// Whether the cables can be attached: usbip-win2 and the tasks are there.
 /// Looked at every 30 s at most, since it starts a process per cable.
-fn installed(count: usize) -> bool {
+fn installed(count: usize, brand: CableBrand) -> bool {
     let mut last = INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, n, answer)) = *last {
-        if n == count && at.elapsed() < INSTALLED_FOR {
+    if let Some((at, n, current_brand, answer)) = *last {
+        if n == count && current_brand == brand && at.elapsed() < INSTALLED_FOR {
             return answer;
         }
     }
-    let answer = sys::installed(count);
-    *last = Some((Instant::now(), count, answer));
+    let answer = sys::installed(count, brand);
+    *last = Some((Instant::now(), count, brand, answer));
     answer
 }
 
-fn attach(cable: usize) {
-    sys::attach(cable);
+fn attach_missing(stopper: &Stopper, brand: CableBrand) {
+    if installed(stopper.count(), brand) {
+        for cable in 0..stopper.count() {
+            if !stopper.attached(cable) {
+                sys::attach(cable, brand);
+            }
+        }
+    }
+}
+
+pub fn configure_managed(count: usize, repair: bool) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("Virtual audio cables are only available on Windows".into());
+    }
+    if count > MAX_CABLES {
+        return Err("Choose up to four virtual cables".into());
+    }
+    if repair || count == 0 {
+        stop();
+    } else if let Some((server, _)) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if count < server.count() {
+            server.resize(count);
+        }
+    }
+    let action = if repair { "repair" } else { "configure" };
+    let result = sys::run_managed_script(action, count);
+    *INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    result?;
+    if count == 0 {
+        return Ok(());
+    }
+    start_managed(count)?;
+    if let Some((server, brand)) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        attach_missing(&server, brand);
+    }
+    if !wait_attached(Duration::from_secs(25)) {
+        return Err("Windows did not connect all requested virtual cables".into());
+    }
+    Ok(())
 }
 
 /// Installs usbip-win2 and the attach task (one administrator prompt).
@@ -380,7 +450,7 @@ pub fn wait_attached(timeout: Duration) -> bool {
             let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
             running
                 .as_ref()
-                .is_some_and(|(s, n)| (0..*n).all(|i| s.attached(i)))
+                .is_some_and(|(s, _)| (0..s.count()).all(|i| s.attached(i)))
         };
         if all {
             return true;
