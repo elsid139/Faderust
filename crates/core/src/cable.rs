@@ -290,14 +290,14 @@ mod sys {
     const MANAGED_SCRIPT: &str = include_str!("soundlane-cable.ps1");
 
     pub fn run_script(action: &str) -> Result<(), String> {
-        launch_script("faderust-cable-setup", SCRIPT, action, MAX_CABLES)
+        launch_script("faderust-cable-setup", SCRIPT, action, MAX_CABLES, None)
     }
 
     pub fn run_managed_script(action: &str, count: usize) -> Result<(), String> {
-        launch_script("soundlane-cable-setup", MANAGED_SCRIPT, action, count)
+        launch_script("soundlane-cable-setup", MANAGED_SCRIPT, action, count, Some(std::process::id()))
     }
 
-    fn launch_script(name: &str, source: &str, action: &str, count: usize) -> Result<(), String> {
+    fn launch_script(name: &str, source: &str, action: &str, count: usize, engine_pid: Option<u32>) -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -312,9 +312,10 @@ mod sys {
             std::env::var("USERNAME").unwrap_or_default()
         );
         let quote = |s: &str| s.replace('\'', "''");
+        let engine_argument = engine_pid.map_or_else(String::new, |pid| format!(",'{pid}'"));
         let command = format!(
             "$p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden \
-             -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','\"{}\"','\"{}\"','{}','{}'; \
+             -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','\"{}\"','\"{}\"','{}','{}'{engine_argument}; \
              exit $p.ExitCode",
             quote(&script.to_string_lossy()),
             quote(&user),
@@ -384,12 +385,23 @@ fn attach_missing(stopper: &Stopper, brand: CableBrand) {
     }
 }
 
-pub fn configure_managed(count: usize, repair: bool) -> Result<(), String> {
+pub fn configure_managed(count: usize, repair: bool, uninstall_driver: bool) -> Result<(), String> {
     if !cfg!(windows) {
         return Err("Virtual audio cables are only available on Windows".into());
     }
     if count > MAX_SOUNDLANE_CABLES {
         return Err("Choose up to two virtual cables".into());
+    }
+    if uninstall_driver {
+        if count != 0 || repair {
+            return Err("The USB/IP driver can only be uninstalled when stopping all cables".into());
+        }
+        // Keep serving the cables until Windows has accepted the uninstall. A
+        // shared driver refusal must leave the current USB/IP sessions intact.
+        sys::run_managed_script("uninstall", 0)?;
+        stop();
+        *INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return Ok(());
     }
     if repair || count == 0 {
         stop();

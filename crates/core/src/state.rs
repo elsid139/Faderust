@@ -719,13 +719,21 @@ fn soundlane_config(previous: Config) -> Config {
     }
 }
 
-pub fn configure_soundlane_cables(state: &AppState, count: usize, repair: bool) -> Result<(), String> {
+pub fn configure_soundlane_cables(
+    state: &AppState,
+    count: usize,
+    repair: bool,
+    uninstall_driver: bool,
+) -> Result<(), String> {
     use std::time::{Duration, Instant};
     let _change = USB_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
     if count > cable::MAX_SOUNDLANE_CABLES {
         return Err("Choose up to two virtual cables".into());
     }
-    let changed = cable::configure_managed(count, repair);
+    let changed = cable::configure_managed(count, repair, uninstall_driver);
+    if uninstall_driver && changed.is_err() {
+        return changed;
+    }
     let current = cable::managed_status().count;
     update_config(state, |config| {
         config.usb_cable = current != 0;
