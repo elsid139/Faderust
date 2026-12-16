@@ -1399,6 +1399,15 @@ impl App {
                 window::minimize(id, false),
                 window::gain_focus(id),
             ]),
+            None if SOUNDLANE_MANAGER_DIR.get().is_some() => {
+                let settings = window::Settings {
+                    visible: true,
+                    ..main_window(self.prefs.win, self.prefs.win_max)
+                };
+                let (id, open) = window::open(settings);
+                self.win_id = Some(id);
+                open.map(|id| Message::WinId(Some(id)))
+            }
             None => Task::none(),
         }
     }
@@ -1895,9 +1904,12 @@ impl App {
         if let Some(w) = app.prefs.win {
             app.size_keep = Some(Size::new(w[2], w[3]));
         }
-        let (main_id, open) = window::open(main_window(app.prefs.win, app.prefs.win_max));
-        app.win_id = Some(main_id);
-        let mut tasks = vec![app.open(dialog), open.map(|id| Message::WinId(Some(id)))];
+        let mut tasks = Vec::new();
+        if managed.is_none() {
+            let (main_id, open) = window::open(main_window(app.prefs.win, app.prefs.win_max));
+            app.win_id = Some(main_id);
+            tasks.extend([app.open(dialog), open.map(|id| Message::WinId(Some(id)))]);
+        }
         if hide_closed(app.hide_after) {
             tasks.push(app.load_apps());
         }
