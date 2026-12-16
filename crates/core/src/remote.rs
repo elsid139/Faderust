@@ -112,6 +112,10 @@ enum Request {
         #[serde(default)]
         repair: bool,
     },
+    StopVirtualCablesAndUninstallDriver {
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
     PrepareTranslationCables {
         #[serde(rename = "requestId")]
         request_id: String,
@@ -473,7 +477,16 @@ fn serve(state: &AppState, stream: TcpStream, managed: bool) -> Result<(), Box<d
                         continue;
                     }
                     Ok(Request::SetVirtualCables { request_id, count, repair }) if managed => {
-                        let result = crate::configure_soundlane_cables(state, count, repair);
+                        let result = crate::configure_soundlane_cables(state, count, repair, false);
+                        send(&mut ws, &Push::RoutesResult {
+                            request_id: &request_id,
+                            applied: result.is_ok(),
+                            error: result.err(),
+                        })?;
+                        continue;
+                    }
+                    Ok(Request::StopVirtualCablesAndUninstallDriver { request_id }) if managed => {
+                        let result = crate::configure_soundlane_cables(state, 0, false, true);
                         send(&mut ws, &Push::RoutesResult {
                             request_id: &request_id,
                             applied: result.is_ok(),
@@ -659,7 +672,7 @@ fn handle(state: &AppState, req: Request) -> Result<bool, String> {
             );
             return Ok(true);
         }
-        Request::GetMixerDevices | Request::SetVirtualCables { .. } | Request::PrepareTranslationCables { .. } | Request::SetDeviceBindings { .. } | Request::SetRoutes { .. } => {
+        Request::GetMixerDevices | Request::SetVirtualCables { .. } | Request::StopVirtualCablesAndUninstallDriver { .. } | Request::PrepareTranslationCables { .. } | Request::SetDeviceBindings { .. } | Request::SetRoutes { .. } => {
             return Err("Unexpected mixer request".into());
         }
         Request::Hello { plugin, .. } => {
