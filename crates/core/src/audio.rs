@@ -144,6 +144,7 @@ pub fn spawn(
     config: Arc<Mutex<Config>>,
     path: PathBuf,
     last_state: Arc<Mutex<Option<UiState>>>,
+    managed: bool,
 ) -> Sender<Command> {
     let (tx, rx) = mpsc::channel();
     // A program recording that took Faderust down last time stays off until
@@ -159,7 +160,7 @@ pub fn spawn(
     }
     thread::Builder::new()
         .name("faderust-engine".into())
-        .spawn(move || run(host, config, path, rx, skip, last_state))
+        .spawn(move || run(host, config, path, rx, skip, last_state, managed))
         .expect("spawn engine thread");
     tx
 }
@@ -174,7 +175,7 @@ fn skipped(device: &str, skip: Option<&str>) -> bool {
     })
 }
 
-fn build(config: &Config, skip: Option<&str>) -> Option<Engine<CpalBackend>> {
+fn build(config: &Config, skip: Option<&str>, managed: bool) -> Option<Engine<CpalBackend>> {
     let engine_config = EngineConfig {
         inputs: config
             .inputs
@@ -199,7 +200,7 @@ fn build(config: &Config, skip: Option<&str>) -> Option<Engine<CpalBackend>> {
             .collect(),
     };
     // Needs at least one input and one output; the UI then offers setup.
-    let engine = Engine::new(CpalBackend::new(), engine_config).ok()?;
+    let engine = Engine::new(crate::state::audio_backend(managed), engine_config).ok()?;
     apply_gains(&engine, config);
     for (i, input) in config.inputs.iter().enumerate() {
         engine.input_fx(i).set(input.fx.into());
@@ -367,12 +368,13 @@ fn run(
     rx: Receiver<Command>,
     skip: Option<String>,
     last_state: Arc<Mutex<Option<UiState>>>,
+    managed: bool,
 ) {
     let watch = Watch::new();
     watch.spawn_watchdog();
     // Opening devices is slow: build from a copy, not under the lock.
     let snapshot_config = || config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let mut engine = build(&snapshot_config(), skip.as_deref());
+    let mut engine = build(&snapshot_config(), skip.as_deref(), managed);
     // Told once the window had time to listen.
     let mut skip_notice = skip
         .as_ref()
@@ -409,7 +411,7 @@ fn run(
                             drop(engine.take());
                             watch.enter(BUILDING);
                             let current = snapshot_config();
-                            engine = build(&current, skip.as_deref());
+                            engine = build(&current, skip.as_deref(), managed);
                             if let Command::ReconfigureReport(reply) = cmd {
                                 if let Some(engine) = &mut engine {
                                     by_hand.extend(engine.maintain());
@@ -597,6 +599,7 @@ fn run(
             engine = build(
                 &config.lock().unwrap_or_else(|e| e.into_inner()),
                 skip.as_deref(),
+                managed,
             );
             last_maintain = None;
             notices = Notices::default();

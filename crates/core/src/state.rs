@@ -56,7 +56,20 @@ pub fn devices(
 // Async so it runs on a worker thread: the main thread's COM apartment
 // belongs to the webview, WASAPI wants its own.
 pub fn get_devices() -> Result<Devices, String> {
-    let backend = CpalBackend::new();
+    get_devices_for(false)
+}
+
+pub(crate) fn audio_backend(managed: bool) -> CpalBackend {
+    if managed {
+        CpalBackend::for_soundlane()
+    } else {
+        CpalBackend::new()
+    }
+}
+
+/// Lists the devices available in the selected audio engine mode.
+pub fn get_devices_for(managed: bool) -> Result<Devices, String> {
+    let backend = audio_backend(managed);
     Ok(Devices {
         inputs: devices(backend.input_devices())?,
         outputs: devices(backend.output_devices())?,
@@ -746,7 +759,7 @@ pub fn configure_soundlane_cables(
     }
     let started = Instant::now();
     loop {
-        let devices = get_devices()?;
+        let devices = get_devices_for(true)?;
         let ready = (1..=count).all(|i| {
             let tag = format!("soundlane virtual {i}");
             [&devices.inputs, &devices.outputs].into_iter().all(|devices| {
@@ -795,6 +808,7 @@ fn start_inner(host: Arc<dyn Host>, dir: &Path, managed: bool) -> Arc<AppState> 
         Arc::clone(&config),
         path.clone(),
         Arc::clone(&last_state),
+        managed,
     );
     let token = remote::load_or_create_token(&dir.join(remote::TOKEN_FILE)).unwrap_or_else(|e| {
         log::write(&format!("Fernsteuerung aus: Token nicht angelegt: {e}"));

@@ -44,6 +44,7 @@ fn program_inputs() -> Vec<DeviceInfo> {
 
 pub struct CpalBackend {
     host: Host,
+    allow_auxiliary_inputs: bool,
 }
 
 impl Default for CpalBackend {
@@ -56,7 +57,22 @@ impl CpalBackend {
     pub fn new() -> Self {
         Self {
             host: ::cpal::default_host(),
+            allow_auxiliary_inputs: true,
         }
+    }
+
+    pub fn for_soundlane() -> Self {
+        Self {
+            allow_auxiliary_inputs: false,
+            ..Self::new()
+        }
+    }
+
+    fn check_auxiliary_input(&self, id: &str) -> Result<(), BackendError> {
+        if !self.allow_auxiliary_inputs && matches!(id, crate::soundboard::ID | crate::net::ID) {
+            return Err(BackendError("The requested audio device is unavailable".into()));
+        }
+        Ok(())
     }
 
     fn device(&self, id: &str) -> Result<Device, BackendError> {
@@ -103,14 +119,16 @@ impl AudioBackend for CpalBackend {
             .collect();
         #[cfg(windows)]
         list.extend(program_inputs());
-        list.push(DeviceInfo {
-            id: crate::soundboard::ID.into(),
-            name: "Soundboard".into(),
-        });
-        list.push(DeviceInfo {
-            id: crate::net::ID.into(),
-            name: format!("Netzwerk (VBAN, UDP {})", crate::net::PORT),
-        });
+        if self.allow_auxiliary_inputs {
+            list.push(DeviceInfo {
+                id: crate::soundboard::ID.into(),
+                name: "Soundboard".into(),
+            });
+            list.push(DeviceInfo {
+                id: crate::net::ID.into(),
+                name: format!("Netzwerk (VBAN, UDP {})", crate::net::PORT),
+            });
+        }
         Ok(list)
     }
 
@@ -132,6 +150,7 @@ impl AudioBackend for CpalBackend {
     }
 
     fn input_format(&self, id: &str) -> Result<StreamFormat, BackendError> {
+        self.check_auxiliary_input(id)?;
         if id == crate::soundboard::ID {
             return Ok(StreamFormat {
                 sample_rate: crate::soundboard::RATE,
@@ -173,6 +192,7 @@ impl AudioBackend for CpalBackend {
         data: InputCallback,
         error: ErrorCallback,
     ) -> Result<CpalStream, BackendError> {
+        self.check_auxiliary_input(id)?;
         if id == crate::soundboard::ID {
             let _ = error;
             return Ok(CpalStream::Sound(crate::soundboard::open(data)));
@@ -353,6 +373,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soundlane_rejects_auxiliary_input_streams() {
+        let backend = CpalBackend::for_soundlane();
+        for id in [crate::soundboard::ID, crate::net::ID] {
+            let format = StreamFormat { sample_rate: 48_000, channels: 2 };
+            assert!(backend.input_format(id).is_err());
+            let result = backend.open_input(id, format, Box::new(|_| {}), Box::new(|| {}));
+            assert!(matches!(result, Err(BackendError(message)) if message == "The requested audio device is unavailable"));
+        }
+    }
 
     #[test]
     fn glitches_are_not_fatal() {

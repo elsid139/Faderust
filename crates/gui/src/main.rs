@@ -1425,9 +1425,10 @@ impl App {
     }
 
     fn load_devices(&self) -> Task<Message> {
-        blocking(faderust_core::get_devices, |r| {
-            Message::Loaded(Loaded::Devices(r))
-        })
+        blocking(
+            || faderust_core::get_devices_for(SOUNDLANE_MANAGER_DIR.get().is_some()),
+            |r| Message::Loaded(Loaded::Devices(r)),
+        )
     }
 
     fn load_usb(&self) -> Task<Message> {

@@ -459,7 +459,7 @@ fn serve(state: &AppState, stream: TcpStream, managed: bool) -> Result<(), Box<d
                 }
                 let request = match request {
                     Ok(Request::GetMixerDevices) => {
-                        match crate::get_devices() {
+                        match crate::state::get_devices_for(managed) {
                             Ok(devices) => {
                                 if managed {
                                     send(&mut ws, &Push::VirtualCables(&crate::cable::managed_status()))?;
@@ -513,7 +513,7 @@ fn serve(state: &AppState, stream: TcpStream, managed: bool) -> Result<(), Box<d
                         continue;
                     }
                     Ok(Request::SetDeviceBindings { request_id, inputs, outputs }) => {
-                        let result = set_bindings(state, &inputs, &outputs);
+                        let result = set_bindings(state, &inputs, &outputs, managed);
                         send(&mut ws, &Push::DeviceBindingsResult {
                             request_id: &request_id,
                             applied: result.is_ok(),
@@ -766,11 +766,16 @@ fn set_routes(state: &AppState, routes: Vec<Route>) -> Result<(), String> {
     crate::send(state, Command::ApplyGains)
 }
 
-fn set_bindings(state: &AppState, inputs: &[Binding], outputs: &[Binding]) -> Result<(), String> {
+fn set_bindings(
+    state: &AppState,
+    inputs: &[Binding],
+    outputs: &[Binding],
+    managed: bool,
+) -> Result<(), String> {
     if inputs.is_empty() && outputs.is_empty() {
         return Err("No mixer bindings requested".into());
     }
-    let devices = crate::get_devices()?;
+    let devices = crate::state::get_devices_for(managed)?;
     crate::state::update_config(state, |config| {
         bind_slots(inputs, &devices.inputs, config.inputs.iter_mut().map(|i| &mut i.device))?;
         bind_slots(outputs, &devices.outputs, config.outputs.iter_mut().map(|o| &mut o.device))
