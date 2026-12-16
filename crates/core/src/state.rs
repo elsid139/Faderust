@@ -706,17 +706,15 @@ fn soundlane_config(previous: Config) -> Config {
         label: name.into(), device: device.into(), buffer_ms: 40, master: Default::default(), release_secs: 0,
     };
     // Match the fixed USB product names so hot-plugging only opens/closes that stream.
-    let mut gains = vec![vec![Gain { muted: true, ..Gain::default() }; 4]; 3];
+    let mut gains = vec![vec![Gain { muted: true, ..Gain::default() }; 2]; 2];
     gains[0][1] = Gain::default();
     gains[1][0] = Gain::default();
     Config {
-        inputs: vec![input("Microphone", ""), input("Soundlane Virtual 1", "Soundlane Virtual 1"),
-            input("Soundlane Virtual 3", "Soundlane Virtual 3")],
-        outputs: vec![output("Speaker", ""), output("Soundlane Virtual 2", "Soundlane Virtual 2"),
-            output("Soundlane Virtual 4", "Soundlane Virtual 4"), output("Second speaker", "")],
+        inputs: vec![input("Microphone", ""), input("Soundlane Virtual 1", "Soundlane Virtual 1")],
+        outputs: vec![output("Speaker", ""), output("Soundlane Virtual 2", "Soundlane Virtual 2")],
         gains,
         usb_cable: previous.usb_cable,
-        usb_cables: previous.usb_cables,
+        usb_cables: previous.usb_cables.min(cable::MAX_SOUNDLANE_CABLES as u8),
         ..Config::default()
     }
 }
@@ -724,8 +722,8 @@ fn soundlane_config(previous: Config) -> Config {
 pub fn configure_soundlane_cables(state: &AppState, count: usize, repair: bool) -> Result<(), String> {
     use std::time::{Duration, Instant};
     let _change = USB_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
-    if count > faderust_usbcable::device::MAX_CABLES {
-        return Err("Choose up to four virtual cables".into());
+    if count > cable::MAX_SOUNDLANE_CABLES {
+        return Err("Choose up to two virtual cables".into());
     }
     let changed = cable::configure_managed(count, repair);
     let current = cable::managed_status().count;

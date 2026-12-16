@@ -1,5 +1,5 @@
 # Manages only Soundlane's devices and the four attach tasks from its legacy build.
-param([string]$User, [ValidateRange(0,4)][int]$Cables, [ValidateSet('configure','repair')][string]$Action)
+param([string]$User, [ValidateRange(0,2)][int]$Cables, [ValidateSet('configure','repair')][string]$Action)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $result = Join-Path $PSScriptRoot 'result.txt'

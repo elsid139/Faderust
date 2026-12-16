@@ -15,6 +15,8 @@ use serde::Serialize;
 
 use crate::log;
 
+pub const MAX_SOUNDLANE_CABLES: usize = 2;
+
 /// Name of the scheduled task that attaches cable `cable` (counted from 0).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn task_name(cable: usize, brand: CableBrand) -> String {
@@ -153,7 +155,7 @@ pub fn start(count: usize) -> Result<(), String> {
 }
 
 pub fn start_managed(count: usize) -> Result<(), String> {
-    start_for(count, CableBrand::Soundlane)
+    start_for(count.min(MAX_SOUNDLANE_CABLES), CableBrand::Soundlane)
 }
 
 fn start_for(count: usize, brand: CableBrand) -> Result<(), String> {
@@ -386,8 +388,8 @@ pub fn configure_managed(count: usize, repair: bool) -> Result<(), String> {
     if !cfg!(windows) {
         return Err("Virtual audio cables are only available on Windows".into());
     }
-    if count > MAX_CABLES {
-        return Err("Choose up to four virtual cables".into());
+    if count > MAX_SOUNDLANE_CABLES {
+        return Err("Choose up to two virtual cables".into());
     }
     if repair || count == 0 {
         stop();
