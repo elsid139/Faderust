@@ -32,6 +32,7 @@ pub enum Glyph {
     /// Window buttons: minimise, maximise, close.
     WinMin,
     WinMax,
+    WinRestore,
     WinClose,
 }
 
@@ -55,7 +56,10 @@ impl<M> canvas::Program<M> for Icon {
     ) -> Vec<Geometry> {
         let mut f = Frame::new(renderer, bounds.size());
         // Designed on 16 x 16, centred in whatever the canvas offers.
-        let window_button = matches!(self.glyph, Glyph::WinMin | Glyph::WinMax | Glyph::WinClose);
+        let window_button = matches!(
+            self.glyph,
+            Glyph::WinMin | Glyph::WinMax | Glyph::WinRestore | Glyph::WinClose
+        );
         // Window buttons span the whole (wide) button: fixed size, white on hover.
         let k = if window_button {
             1.2
@@ -255,6 +259,23 @@ impl<M> canvas::Program<M> for Icon {
                     (1.6 * k).into(),
                 );
                 f.stroke(&frame, line);
+            }
+            Glyph::WinRestore => {
+                // Two overlapping squares, as Windows draws it.
+                let back = Path::new(|b| {
+                    b.move_to(p(5.6, 5.0));
+                    b.line_to(p(5.6, 3.2));
+                    b.line_to(p(12.8, 3.2));
+                    b.line_to(p(12.8, 10.4));
+                    b.line_to(p(11.0, 10.4));
+                });
+                f.stroke(&back, line);
+                let front = Path::rounded_rectangle(
+                    p(3.2, 5.6),
+                    Size::new(7.2 * k, 7.2 * k),
+                    (1.2 * k).into(),
+                );
+                f.stroke(&front, line);
             }
             Glyph::WinClose => {
                 f.stroke(&Path::line(p(3.5, 3.5), p(12.5, 12.5)), line);

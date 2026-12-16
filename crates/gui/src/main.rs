@@ -307,6 +307,9 @@ pub struct App {
     popup_id: Option<window::Id>,
     /// The settings dialog in a window of its own.
     dialog_win: Option<window::Id>,
+    /// Whether the main / dialog window is maximised (for the button's symbol).
+    max_main: bool,
+    max_dialog: bool,
     /// Its width, so the navigation can shrink to icons when it is narrow.
     dialog_w: f32,
     /// Picture of the desk with the areas marked on it.
@@ -349,6 +352,10 @@ pub struct App {
     pub autostart: bool,
     /// Recording device that programs pick after "+ Programm-Mikro".
     pub mic_device: Option<String>,
+    /// Last seen change count of the paired network senders.
+    net_ver: u64,
+    /// Why pairing could not start.
+    pub net_error: String,
     pub mic_default: bool,
     /// What is typed in the colour fields of the design dialog.
     pub accent_input: Option<String>,
@@ -523,6 +530,9 @@ pub enum Edit {
     UsbCount(u8),
     UsbRemove,
     UsbRepair,
+    NetPair,
+    NetPairStop,
+    NetUnpair(String),
     Autostart(bool),
     OpenLogFolder,
     CopyLog,
@@ -634,6 +644,7 @@ pub enum Message {
     WindowClose(window::Id),
     ClosePopup,
     PopupOpened(window::Id),
+    DialogHwnd(u64),
     Minimize,
     ToggleMax,
     Drag,
@@ -641,6 +652,7 @@ pub enum Message {
     LogAction(iced::widget::text_editor::Action),
     /// The window got another size (logical).
     Resized(window::Id, Size),
+    Maxed(window::Id, bool),
     Moved(window::Id, Point),
     /// The window lost focus (closes the tray popup).
     Unfocused(window::Id),
@@ -1189,6 +1201,22 @@ impl App {
         ) else {
             return;
         };
+        let maximized = win_maximized(self.hwnd);
+        if maximized != self.prefs.win_max {
+            faderust_core::log::write(if maximized {
+                "Fenster gemerkt: maximiert"
+            } else {
+                "Fenster gemerkt: nicht maximiert"
+            });
+            let mut prefs = self.prefs.clone();
+            prefs.win_max = maximized;
+            shell::save_prefs(&self.dir, &prefs);
+            self.prefs = prefs;
+        }
+        // A maximised window has the screen's size, not the one to go back to.
+        if maximized {
+            return;
+        }
         let win = Some([pos.x, pos.y, size.width, size.height]);
         if self.restore.is_none() {
             if let Some(px) = win_rect(self.hwnd) {
@@ -1322,7 +1350,10 @@ impl App {
                 let (id, open) = window::open(settings);
                 self.dialog_win = Some(id);
                 self.dialog_w = size.width;
-                open.map(Message::PopupOpened)
+                // Centre it over the main window in real pixels: the logical
+                // position above is wrong on a second monitor or another scale.
+                open.then(move |_| window::raw_id::<Message>(id))
+                    .map(Message::DialogHwnd)
             }
             (None, Some(id)) => {
                 self.dialog_win = None;
@@ -1687,6 +1718,18 @@ impl App {
         // No settings file yet: the first start, so show the first steps.
         let first_start = !shell::prefs_path(&dir).exists();
         let prefs = shell::load_prefs(&dir);
+        faderust_core::net::pair::load(
+            prefs
+                .net_paired
+                .iter()
+                .map(|p| (p[0].clone(), p[1].clone(), p[2].clone()))
+                .collect(),
+        );
+        faderust_core::net::pair::set_computer(
+            &std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "Faderust".into()),
+        );
         apply_look(&prefs);
         let dialog = std::env::var("FADERUST_DIALOG")
             .ok()
@@ -1716,6 +1759,8 @@ impl App {
             mini_prev: None,
             popup_id: None,
             dialog_win: None,
+            max_main: false,
+            max_dialog: false,
             dialog_w: 1400.0,
             popup_at: None,
             popup_hid_main: false,
@@ -1744,6 +1789,8 @@ impl App {
             dir,
             autostart: shell::autostart_enabled(),
             mic_device: None,
+            net_ver: 0,
+            net_error: String::new(),
             mic_default: true,
             accent_input: None,
             picker: None,
@@ -1838,7 +1885,7 @@ impl App {
         if let Some(w) = app.prefs.win {
             app.size_keep = Some(Size::new(w[2], w[3]));
         }
-        let (main_id, open) = window::open(main_window(app.prefs.win));
+        let (main_id, open) = window::open(main_window(app.prefs.win, app.prefs.win_max));
         app.win_id = Some(main_id);
         let mut tasks = vec![app.open(dialog), open.map(|id| Message::WinId(Some(id)))];
         if hide_closed(app.hide_after) {
@@ -2169,7 +2216,7 @@ impl App {
             }
             Message::Hwnd(h) => {
                 self.hwnd = h;
-                if let Some(rect) = self.prefs.win_px {
+                if let (Some(rect), false) = (self.prefs.win_px, self.prefs.win_max) {
                     if px_on_screen(rect) {
                         faderust_core::log::write(&format!(
                             "Fenster setzen (Pixel): {},{} {}x{}",
@@ -2196,6 +2243,9 @@ impl App {
             }
             Message::PopupAt(screen) => return self.open_popup(screen),
             Message::PopupOpened(_) => {}
+            Message::DialogHwnd(h) => {
+                center_over(self.hwnd, h);
+            }
             Message::ClosePopup => return self.close_popup(),
             Message::WindowClose(id) => {
                 if self.dialog_win == Some(id) {
@@ -2292,7 +2342,18 @@ impl App {
                     self.win_dirty = Some(Instant::now());
                 }
             }
+            Message::Maxed(id, max) => {
+                if Some(id) == self.win_id {
+                    self.max_main = max;
+                } else if Some(id) == self.dialog_win {
+                    self.max_dialog = max;
+                }
+            }
             Message::Resized(id, size) => {
+                if Some(id) == self.win_id || Some(id) == self.dialog_win {
+                    self.jobs
+                        .push(window::is_maximized(id).map(move |m| Message::Maxed(id, m)));
+                }
                 if Some(id) == self.dialog_win && size.width >= 200.0 {
                     self.dialog_w = size.width;
                 }
@@ -2437,6 +2498,9 @@ impl App {
             }
             Message::Quit => {
                 self.remember_window();
+                // A recording still in its first seconds would otherwise look
+                // like a crash at the next start and be skipped.
+                faderust_core::apps::capture::clean_exit();
                 faderust_core::log::write("Faderust beendet");
                 // A stream that never closes must not keep the process, and
                 // with it the audio devices, alive after Quit.
@@ -2488,6 +2552,21 @@ impl App {
                 }
             }
             Message::Frame(now) => {
+                // A sender was paired or removed: keep the list.
+                let net = faderust_core::net::pair::version();
+                if net != self.net_ver {
+                    self.net_ver = net;
+                    let list: Vec<[String; 3]> = faderust_core::net::pair::export()
+                        .into_iter()
+                        .map(|(t, n, k)| [t, n, k])
+                        .collect();
+                    let mut prefs = self.prefs.clone();
+                    prefs.net_paired = list;
+                    if prefs != self.prefs {
+                        shell::save_prefs(&self.dir, &prefs);
+                        self.prefs = prefs;
+                    }
+                }
                 #[cfg_attr(not(windows), allow(unused_mut))]
                 let mut show = INSTANCE
                     .lock()
@@ -3013,6 +3092,14 @@ impl App {
                     |r| Message::Loaded(Loaded::Done(Then::Usb, r)),
                 ));
             }
+            Edit::NetPair => {
+                self.net_error.clear();
+                if let Err(e) = faderust_core::net::pair::start_pairing() {
+                    self.net_error = format!("{} {e}", i18n::tr("Koppeln nicht möglich:"));
+                }
+            }
+            Edit::NetPairStop => faderust_core::net::pair::stop_pairing(),
+            Edit::NetUnpair(token) => faderust_core::net::pair::unpair(&token),
             Edit::UsbRepair => {
                 self.usb_busy = true;
                 self.dialog_error.clear();
@@ -3770,7 +3857,11 @@ impl App {
                     }
                 ),
                 win(
-                    icons::Glyph::WinMax,
+                    if (dialog && self.max_dialog) || (!dialog && self.max_main) {
+                        icons::Glyph::WinRestore
+                    } else {
+                        icons::Glyph::WinMax
+                    },
                     false,
                     if dialog {
                         Message::DialogMax
@@ -5488,6 +5579,58 @@ fn win_rect(h: u64) -> Option<[i32; 4]> {
     (rect[2] >= 200 && rect[3] >= 200).then_some(rect)
 }
 
+/// Whether the main window is maximised.
+#[cfg(windows)]
+fn win_maximized(h: u64) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+    // SAFETY: a plain query on the handle iced gave us.
+    h != 0 && unsafe { IsZoomed(HWND(h as usize as *mut std::ffi::c_void)).as_bool() }
+}
+
+#[cfg(not(windows))]
+fn win_maximized(_: u64) -> bool {
+    false
+}
+
+/// Moves the dialog window to the middle of the main window, in physical
+/// pixels.
+#[cfg(windows)]
+fn center_over(main: u64, dialog: u64) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    if main == 0 || dialog == 0 {
+        return;
+    }
+    let m = HWND(main as usize as *mut std::ffi::c_void);
+    let d = HWND(dialog as usize as *mut std::ffi::c_void);
+    let (mut rm, mut rd) = (RECT::default(), RECT::default());
+    // SAFETY: plain queries and a move of our own windows; failures are ignored.
+    unsafe {
+        if IsIconic(m).as_bool()
+            || GetWindowRect(m, &mut rm).is_err()
+            || GetWindowRect(d, &mut rd).is_err()
+        {
+            return;
+        }
+        let (dw, dh) = (rd.right - rd.left, rd.bottom - rd.top);
+        let x = rm.left + ((rm.right - rm.left) - dw) / 2;
+        let y = rm.top + ((rm.bottom - rm.top) - dh) / 2;
+        let _ = SetWindowPos(
+            d,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn center_over(_: u64, _: u64) {}
+
 #[cfg(windows)]
 fn set_win_rect(h: u64, r: [i32; 4]) {
     use windows::Win32::Foundation::HWND;
@@ -5556,7 +5699,7 @@ fn window_on_screen(w: [f32; 4]) -> bool {
 }
 
 /// The main window. The title bar is drawn by the app; closing goes to the tray.
-fn main_window(saved: Option<[f32; 4]>) -> window::Settings {
+fn main_window(saved: Option<[f32; 4]>, maximized: bool) -> window::Settings {
     let minimized = std::env::args().any(|a| a == shell::MINIMIZED_ARG);
     let kept = saved.filter(|w| window_on_screen(*w));
     if saved.is_some() && kept.is_none() {
@@ -5573,6 +5716,7 @@ fn main_window(saved: Option<[f32; 4]>) -> window::Settings {
         min_size: Some(Size::new(480.0, 420.0)),
         icon: window::icon::from_file_data(LOGO, None).ok(),
         decorations: false,
+        maximized,
         visible: !minimized,
         exit_on_close_request: false,
         ..window::Settings::default()

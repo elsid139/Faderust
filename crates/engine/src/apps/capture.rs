@@ -209,6 +209,16 @@ fn mark_starting(exe: &str) {
     }
 }
 
+/// Called on a clean quit: the program recordings did not take Faderust down,
+/// so the next start must not skip them.
+#[cfg(windows)]
+pub fn clean_exit() {
+    clear_marker();
+}
+
+#[cfg(not(windows))]
+pub fn clean_exit() {}
+
 fn clear_marker() {
     if let Some(path) = CRASH_MARKER.get() {
         let _ = std::fs::remove_file(path);

@@ -16,6 +16,11 @@ cpal = ["dep:cpal"]
 [dependencies]
 audioadapter-buffers = "5.1"
 cpal = { version = "0.18", optional = true }
+getrandom = "0.4"
+spake2 = { version = "0.5.0-pre.0", features = ["getrandom"] }
+chacha20poly1305 = "0.11"
+hmac = "0.13"
+sha2 = "0.11"
 hound = "3"
 puremp3 = "0.1"
 nnnoiseless = { version = "0.5.2", default-features = false }

@@ -23,6 +23,8 @@ pub enum CpalStream {
     Device(Stream),
     /// The soundboard input, see [`crate::soundboard`].
     Sound(crate::soundboard::SoundStream),
+    /// Audio from another computer, see [`crate::net`].
+    Net(crate::net::NetStream),
     #[cfg(windows)]
     Program(crate::apps::capture::ProgramCapture),
 }
@@ -105,6 +107,10 @@ impl AudioBackend for CpalBackend {
             id: crate::soundboard::ID.into(),
             name: "Soundboard".into(),
         });
+        list.push(DeviceInfo {
+            id: crate::net::ID.into(),
+            name: format!("Netzwerk (VBAN, UDP {})", crate::net::PORT),
+        });
         Ok(list)
     }
 
@@ -130,6 +136,12 @@ impl AudioBackend for CpalBackend {
             return Ok(StreamFormat {
                 sample_rate: crate::soundboard::RATE,
                 channels: crate::soundboard::CHANNELS,
+            });
+        }
+        if id == crate::net::ID {
+            return Ok(StreamFormat {
+                sample_rate: crate::net::RATE,
+                channels: crate::net::CHANNELS,
             });
         }
         #[cfg(windows)]
@@ -164,6 +176,12 @@ impl AudioBackend for CpalBackend {
         if id == crate::soundboard::ID {
             let _ = error;
             return Ok(CpalStream::Sound(crate::soundboard::open(data)));
+        }
+        if id == crate::net::ID {
+            let _ = error;
+            return crate::net::open(data)
+                .map(CpalStream::Net)
+                .map_err(BackendError);
         }
         #[cfg(windows)]
         if let Some(exe) = id.strip_prefix(PROGRAM_PREFIX) {
@@ -217,7 +235,7 @@ impl AudioBackend for CpalBackend {
 
     fn reports_own_end(&self, id: &str) -> bool {
         // A recording signals an error once its program quits.
-        id.starts_with(PROGRAM_PREFIX) || id == crate::soundboard::ID
+        id.starts_with(PROGRAM_PREFIX) || id == crate::soundboard::ID || id == crate::net::ID
     }
 }
 

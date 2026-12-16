@@ -257,6 +257,12 @@ pub struct Prefs {
     /// The same in physical pixels as Windows has it (x, y, width, height).
     /// Logical values break when monitors have different scaling.
     pub win_px: Option<[i32; 4]>,
+    /// The main window was maximised when it was last closed; `win` then
+    /// stays the size it has when it is not.
+    pub win_max: bool,
+    /// Senders paired with the network input: (token, name).
+    /// Paired senders: token, name, audio key (hex).
+    pub net_paired: Vec<[String; 3]>,
     /// "desk" or "matrix".
     pub view: String,
     /// Seconds of silence after which a program leaves the desk; `None` is the default.

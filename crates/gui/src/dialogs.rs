@@ -2385,7 +2385,13 @@ fn settings(app: &App) -> Element<'_, Message> {
                     card("Stream Deck", deck_section(app)),
                 ]
             ),
-            cards(1, vec![card("Programm-Mikro", mic_section(app)),]),
+            cards(
+                1,
+                vec![
+                    card("Programm-Mikro", mic_section(app)),
+                    card("Ton von anderem Rechner", net_section(app)),
+                ]
+            ),
         ]
         .spacing(12)
         .align_y(Vertical::Top)
@@ -2424,6 +2430,59 @@ fn settings(app: &App) -> Element<'_, Message> {
 
 /// "Programm-Mikro": an output on a virtual cable, so Discord, Teams & co.
 /// get Faderust's microphone mix by recording the cable's other end.
+/// Pairing with senders on other computers (the network input).
+fn net_section(app: &App) -> Element<'_, Message> {
+    use faderust_core::net::pair;
+    let mut col = column![hint(
+        "Ton von einem anderen Rechner im Heimnetz (Linux, Mac, Windows) als Eingang. Auf dem anderen Rechner läuft faderust-send; es findet diesen PC selbst. Gekoppelt wird einmal mit einem Code, danach nimmt Faderust nur noch Ton von gekoppelten Geräten an. Der Ton wird verschlüsselt, der Code wird per SPAKE2 geprüft.",
+    )]
+    .spacing(10);
+    match pair::pairing() {
+        Some((code, left)) => {
+            col = col
+                .push(
+                    text(format!("{} {}", &code[..3], &code[3..]))
+                        .size(34)
+                        .font(BOLD)
+                        .color(signal()),
+                )
+                .push(hint(format!(
+                    "{} {left} s. {}",
+                    tr("Gibt diesen Code in faderust-send ein, noch"),
+                    tr("Fünf falsche Eingaben beenden das Koppeln.")
+                )))
+                .push(btn("Koppeln beenden", edit(Edit::NetPairStop), false));
+        }
+        None => {
+            col = col.push(btn("Koppeln starten", edit(Edit::NetPair), true));
+        }
+    }
+    if !app.net_error.is_empty() {
+        col = col.push(
+            text(app.net_error.clone())
+                .size(12)
+                .color(Color::from_rgb(1.0, 0.45, 0.35)),
+        );
+    }
+    let paired = pair::paired();
+    if paired.is_empty() {
+        col = col.push(hint("Noch kein Gerät gekoppelt."));
+    } else {
+        for (token, name) in paired {
+            col = col.push(
+                row![
+                    text(name).size(13).color(text_color()),
+                    space().width(Length::Fill),
+                    btn("Entfernen", edit(Edit::NetUnpair(token)), false),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
+            );
+        }
+    }
+    col.into()
+}
+
 fn mic_section(app: &App) -> Element<'_, Message> {
     if let Some(device) = &app.mic_device {
         return column![
