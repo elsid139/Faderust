@@ -7,13 +7,13 @@
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::device::{self, Control, State, EP_PLAY, PACKET_BYTES};
+use crate::device::{self, CableBrand, Control, State, EP_PLAY, PACKET_BYTES};
 use crate::ring::Ring;
 use crate::wire::{self, Command, IsoPacket, Request, RetSubmit};
 
@@ -55,6 +55,12 @@ impl Cable {
         }
     }
 
+    fn disconnect(&self) {
+        if let Some(stream) = self.active.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
     fn attached(&self) -> bool {
         self.active
             .lock()
@@ -65,6 +71,8 @@ impl Cable {
 
 pub struct Server {
     cables: Vec<Arc<Cable>>,
+    count: Arc<AtomicUsize>,
+    brand: CableBrand,
     listener: TcpListener,
     stop: Arc<AtomicBool>,
 }
@@ -75,6 +83,7 @@ pub struct Server {
 pub struct Stopper {
     stop: Arc<AtomicBool>,
     cables: Vec<Arc<Cable>>,
+    count: Arc<AtomicUsize>,
     port: u16,
 }
 
@@ -84,18 +93,22 @@ impl Stopper {
         self.cables.get(cable).is_some_and(|c| c.attached())
     }
 
+    pub fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    /// Existing connections and their rings survive a growth or a tail removal.
+    pub fn resize(&self, count: usize) {
+        let count = count.min(device::MAX_CABLES);
+        let before = self.count.swap(count, Ordering::SeqCst);
+        for index in (count..before).rev() {
+            self.cables[index].disconnect();
+        }
+    }
+
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        for cable in &self.cables {
-            let active = cable
-                .active
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            if let Some(s) = active {
-                let _ = s.shutdown(Shutdown::Both);
-            }
-        }
+        self.resize(0);
         // Wakes the accept call.
         let _ = TcpStream::connect(("127.0.0.1", self.port));
     }
@@ -109,9 +122,14 @@ impl Server {
 
     /// A server with `count` cables (1 to [`device::MAX_CABLES`]).
     pub fn bind_cables(port: u16, count: usize) -> io::Result<Self> {
-        let count = count.clamp(1, device::MAX_CABLES);
+        Self::bind_with_brand(port, count, CableBrand::Faderust)
+    }
+
+    pub fn bind_with_brand(port: u16, count: usize, brand: CableBrand) -> io::Result<Self> {
         Ok(Self {
-            cables: (0..count).map(|_| Arc::new(Cable::new())).collect(),
+            cables: (0..device::MAX_CABLES).map(|_| Arc::new(Cable::new())).collect(),
+            count: Arc::new(AtomicUsize::new(count.clamp(1, device::MAX_CABLES))),
+            brand,
             // Local only: nobody else on the network may attach.
             listener: TcpListener::bind(("127.0.0.1", port))?,
             stop: Arc::new(AtomicBool::new(false)),
@@ -122,6 +140,7 @@ impl Server {
         Stopper {
             stop: self.stop.clone(),
             cables: self.cables.clone(),
+            count: self.count.clone(),
             port: self.port(),
         }
     }
@@ -145,10 +164,12 @@ impl Server {
             }
             let cables = self.cables.clone();
             let stop = self.stop.clone();
+            let count = self.count.clone();
+            let brand = self.brand;
             thread::Builder::new()
                 .name("usbcable-connection".into())
                 .spawn(move || {
-                    if let Err(e) = serve(stream, &cables, &stop) {
+                    if let Err(e) = serve(stream, &cables, &count, &stop, brand) {
                         // A closed connection is the normal way to detach.
                         if e.kind() != io::ErrorKind::UnexpectedEof {
                             eprintln!("usbcable: connection ended: {e}");
@@ -184,11 +205,17 @@ struct IsoJob {
     data: Vec<u8>,
 }
 
-fn serve(mut stream: TcpStream, cables: &[Arc<Cable>], stop: &AtomicBool) -> io::Result<()> {
+fn serve(
+    mut stream: TcpStream,
+    cables: &[Arc<Cable>],
+    count: &AtomicUsize,
+    stop: &AtomicBool,
+    brand: CableBrand,
+) -> io::Result<()> {
     stream.set_nodelay(true)?;
     match wire::read_request(&mut stream)? {
         Request::DevList => {
-            let devices: Vec<_> = (0..cables.len())
+            let devices: Vec<_> = (0..count.load(Ordering::SeqCst))
                 .map(|i| device::info(&busid(i), i))
                 .collect();
             wire::write_all(&mut stream, &wire::encode_devlist_reply(&devices))?;
@@ -196,30 +223,31 @@ fn serve(mut stream: TcpStream, cables: &[Arc<Cable>], stop: &AtomicBool) -> io:
             Ok(())
         }
         Request::Import { busid: wanted } => {
-            let Some(index) = (0..cables.len()).find(|&i| busid(i) == wanted) else {
+            let Some(index) = (0..count.load(Ordering::SeqCst)).find(|&i| busid(i) == wanted) else {
                 return wire::write_all(&mut stream, &wire::encode_import_error());
             };
             let cable = &cables[index];
-            let dev = device::info(&wanted, index);
-            wire::write_all(&mut stream, &wire::encode_import_reply(&dev))?;
-            *cable.active.lock().unwrap_or_else(|e| e.into_inner()) = stream.try_clone().ok();
-            // A stop that came before the connection was registered would
-            // otherwise leave it running.
-            if stop.load(Ordering::SeqCst) {
-                let _ = stream.shutdown(Shutdown::Both);
+            let mut active = cable.active.lock().unwrap_or_else(|e| e.into_inner());
+            if stop.load(Ordering::SeqCst) || index >= count.load(Ordering::SeqCst) || active.is_some() {
+                return wire::write_all(&mut stream, &wire::encode_import_error());
             }
-            let result = run_urbs(stream, &cable.ring, index);
+            *active = Some(stream.try_clone()?);
+            drop(active);
+            let dev = device::info(&wanted, index);
+            let result = wire::write_all(&mut stream, &wire::encode_import_reply(&dev))
+                .and_then(|_| run_urbs(stream, &cable.ring, index, brand));
             *cable.active.lock().unwrap_or_else(|e| e.into_inner()) = None;
             result
         }
     }
 }
 
-fn run_urbs(stream: TcpStream, ring: &Arc<Ring>, cable: usize) -> io::Result<()> {
+fn run_urbs(stream: TcpStream, ring: &Arc<Ring>, cable: usize, brand: CableBrand) -> io::Result<()> {
     let shared = Arc::new(Shared {
         writer: Mutex::new(stream.try_clone()?),
         state: Mutex::new(State {
             cable,
+            brand,
             ..State::default()
         }),
         pending: Mutex::new(HashSet::new()),
@@ -773,4 +801,27 @@ mod tests {
         assert!(matches!(second.read(&mut byte), Ok(0)));
         assert!(done.join().unwrap().is_ok());
     }
+
+    #[test]
+    fn resizing_keeps_existing_usb_sessions() {
+        let server = start();
+        let stopper = server.stopper();
+        let mut retained = connect_to(&server, "1-1");
+        retained.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let original = server.ring(0);
+        stopper.resize(4);
+        let mut removed = connect_to(&server, "1-4");
+        removed.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert!(stopper.attached(0) && stopper.attached(3));
+        stopper.resize(2);
+        assert!(matches!(removed.read(&mut [0]), Ok(0)));
+        assert!(stopper.attached(0));
+        assert!(Arc::ptr_eq(&original, &server.ring(0)));
+        let get_status = [0x80, 0, 0, 0, 0, 0, 2, 0];
+        retained.write_all(&cmd_submit(1, true, 0, get_status, 2, wire::NO_PACKETS)).unwrap();
+        assert_eq!(status(&read_reply_header(&mut retained)), 0);
+        retained.read_exact(&mut [0; 2]).unwrap();
+        stopper.stop();
+    }
+
 }

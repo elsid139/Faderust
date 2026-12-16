@@ -690,23 +690,93 @@ pub fn streamdeck_status(state: &AppState, version_file: Option<PathBuf>) -> Str
 /// cable, audio thread and Stream Deck remote. `dir` is the app's config
 /// folder (it is created).
 pub fn start(host: Arc<dyn Host>, dir: &Path) -> Arc<AppState> {
+    start_inner(host, dir, false)
+}
+
+pub fn start_soundlane(host: Arc<dyn Host>, dir: &Path) -> Arc<AppState> {
+    start_inner(host, dir, true)
+}
+
+fn soundlane_config(previous: Config) -> Config {
+    use crate::config::Gain;
+    let input = |name: &str, device: &str| InputEntry {
+        label: name.into(), device: device.into(), fx: Default::default(), duck: Default::default(), muted: false,
+    };
+    let output = |name: &str, device: &str| OutputEntry {
+        label: name.into(), device: device.into(), buffer_ms: 40, master: Default::default(), release_secs: 0,
+    };
+    // Match the fixed USB product names so hot-plugging only opens/closes that stream.
+    let mut gains = vec![vec![Gain { muted: true, ..Gain::default() }; 2]; 2];
+    gains[0][1] = Gain::default();
+    gains[1][0] = Gain::default();
+    Config {
+        inputs: vec![input("Microphone", ""), input("Soundlane Virtual 1", "Soundlane Virtual 1")],
+        outputs: vec![output("Speaker", ""), output("Soundlane Virtual 2", "Soundlane Virtual 2")],
+        gains,
+        usb_cable: previous.usb_cable,
+        usb_cables: previous.usb_cables.min(cable::MAX_SOUNDLANE_CABLES as u8),
+        ..Config::default()
+    }
+}
+
+pub fn configure_soundlane_cables(state: &AppState, count: usize, repair: bool) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    let _change = USB_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+    if count > cable::MAX_SOUNDLANE_CABLES {
+        return Err("Choose up to two virtual cables".into());
+    }
+    let changed = cable::configure_managed(count, repair);
+    let current = cable::managed_status().count;
+    update_config(state, |config| {
+        config.usb_cable = current != 0;
+        config.usb_cables = current as u8;
+        Ok(())
+    })?;
+    changed?;
+    if count == 0 {
+        return Ok(());
+    }
+    let started = Instant::now();
+    loop {
+        let devices = get_devices()?;
+        let ready = (1..=count).all(|i| {
+            let tag = format!("soundlane virtual {i}");
+            [&devices.inputs, &devices.outputs].into_iter().all(|devices| {
+                devices.iter().any(|device| crate::names::own_cable(&device.name).as_deref() == Some(tag.as_str()))
+            })
+        });
+        if ready {
+            return Ok(());
+        }
+        if started.elapsed() >= Duration::from_secs(15) {
+            return Err("Windows did not make all requested audio endpoints available".into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn start_inner(host: Arc<dyn Host>, dir: &Path, managed: bool) -> Arc<AppState> {
     let _ = std::fs::create_dir_all(dir);
     log::init(dir.join("faderust.log"));
     #[cfg(windows)]
     faderust_engine::apps::capture::set_crash_marker(dir.join("capture-starting"));
     let path = dir.join("config.toml");
+    let initial = || if managed { Config::default() } else { first_start() };
     let config = match Config::load(&path) {
         Ok(Some(c)) => c,
-        Ok(None) => first_start(),
+        Ok(None) => initial(),
         Err(e) => {
             // Keep the broken file for the user, start fresh.
             log::write(&format!("{}: {e}", path.display()));
             let _ = std::fs::rename(&path, path.with_extension("toml.broken"));
-            first_start()
+            initial()
         }
     };
+    let config = if managed { soundlane_config(config) } else { config };
     if config.usb_cable {
-        if let Err(e) = cable::start(cable::clamp_count(config.usb_cables)) {
+        let count = cable::clamp_count(config.usb_cables);
+        let result = if managed { cable::start_managed(count) } else { cable::start(count) };
+        if let Err(e) = result {
             log::write(&format!("USB-Kabel: {e}"));
         }
     }
@@ -730,7 +800,7 @@ pub fn start(host: Arc<dyn Host>, dir: &Path) -> Arc<AppState> {
         last_state,
         token,
     });
-    remote::spawn(Arc::clone(&state));
+    remote::spawn(Arc::clone(&state), managed);
     state
 }
 

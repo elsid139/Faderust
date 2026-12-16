@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/engine", "crates/core", "crates/gui", "crates/usbcable"]
+members = ["crates/engine", "crates/core", "crates/gui", "crates/usbcable", "crates/send"]
 
 [workspace.package]
-version = "0.8.9"
+version = "0.8.10"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Niklas970/faderust"

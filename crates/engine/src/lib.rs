@@ -17,6 +17,7 @@ pub mod lane;
 pub mod lang;
 pub mod matrix;
 pub mod meter;
+pub mod net;
 pub mod node;
 pub mod soundboard;
 

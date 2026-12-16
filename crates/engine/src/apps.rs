@@ -141,22 +141,18 @@ pub trait SystemAudio: Send + Sync {
 /// product name ("faderust cable", "faderust cable 2" …), lowercase. The
 /// playback and the recording side of one cable give the same value.
 pub fn own_cable(name: &str) -> Option<String> {
-    let n = name.to_lowercase();
-    let start = n.rfind("(faderust cable")?;
-    let end = n[start..].find(')')? + start;
-    Some(n[start + 1..end].to_string())
+    own_cable_tag(name).map(str::to_ascii_lowercase)
 }
 
 /// [`own_cable`] without allocating: the tag with its original case.
 pub fn own_cable_tag(name: &str) -> Option<&str> {
-    // ASCII-only search, so the byte index fits the original text.
-    let bytes = name.as_bytes();
-    let pat = b"(faderust cable";
-    let start = (0..bytes.len().checked_sub(pat.len())? + 1)
-        .rev()
-        .find(|&i| bytes[i..i + pat.len()].eq_ignore_ascii_case(pat))?;
-    let end = name[start..].find(')')? + start;
-    name.get(start + 1..end)
+    let tag = name.rsplit_once('(')?.1.split_once(')')?.0;
+    let tag = tag.split_once("- ").filter(|(prefix, _)| {
+        !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit())
+    }).map_or(tag, |(_, product)| product);
+    ["faderust cable", "soundlane virtual"].iter().any(|pattern| {
+        tag.get(..pattern.len()).is_some_and(|head| head.eq_ignore_ascii_case(pattern))
+    }).then_some(tag)
 }
 
 /// True for Faderust's own virtual cables (both sides), by device name.
@@ -236,6 +232,7 @@ mod tests {
             "Speakers (Faderust Cable 2)",
             "Mikrofon (FADERUST CABLE)",
             "İ Lautsprecher (Faderust Cable 3)",
+            "Recording (2- Soundlane Virtual 1)",
             "Realtek Audio",
             "(Faderust Cable",
             "",

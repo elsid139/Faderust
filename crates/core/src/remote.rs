@@ -26,6 +26,7 @@ use crate::AppState;
 
 /// Fixed so the plugin finds Faderust without setup.
 pub const PORT: u16 = 47811;
+pub const SOUNDLANE_PORT: u16 = 47813;
 const PROTOCOL: u32 = 4;
 /// Where the plugin's token file is read from, inside the config folder.
 pub const TOKEN_FILE: &str = "remote.token";
@@ -104,6 +105,13 @@ enum Request {
         communications: bool,
     },
     GetMixerDevices,
+    SetVirtualCables {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        count: usize,
+        #[serde(default)]
+        repair: bool,
+    },
     PrepareTranslationCables {
         #[serde(rename = "requestId")]
         request_id: String,
@@ -362,6 +370,8 @@ enum Push<'a> {
     Icons { icons: &'a Icons },
     Devices(&'a crate::WindowsAudio),
     MixerDevices(&'a crate::Devices),
+    VirtualCables(&'a crate::cable::Status),
+    PhysicalConnections { microphone: bool, speaker: bool },
     RoutesResult {
         #[serde(rename = "requestId")]
         request_id: &'a str,
@@ -379,11 +389,12 @@ enum Push<'a> {
 
 /// Starts listening; without the port (taken by something else) Faderust
 /// runs on without remote control.
-pub fn spawn(state: Arc<AppState>) {
-    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)) {
+pub fn spawn(state: Arc<AppState>, managed: bool) {
+    let port = if managed { SOUNDLANE_PORT } else { PORT };
+    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("remote control: port {PORT}: {e}");
+            eprintln!("remote control: port {port}: {e}");
             return;
         }
     };
@@ -395,7 +406,7 @@ pub fn spawn(state: Arc<AppState>) {
                 let _ = thread::Builder::new()
                     .name("faderust-remote-client".into())
                     .spawn(move || {
-                        if let Err(e) = serve(&state, stream) {
+                        if let Err(e) = serve(&state, stream, managed) {
                             eprintln!("remote control: {e}");
                         }
                     });
@@ -416,7 +427,7 @@ fn check_origin(req: &Handshake, res: Response) -> Result<Response, ErrorRespons
     Ok(res)
 }
 
-fn serve(state: &AppState, stream: TcpStream) -> Result<(), Box<dyn std::error::Error>> {
+fn serve(state: &AppState, stream: TcpStream, managed: bool) -> Result<(), Box<dyn std::error::Error>> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut ws = tungstenite::accept_hdr(stream, check_origin)?;
     ws.get_ref().set_read_timeout(Some(POLL))?;
@@ -445,12 +456,32 @@ fn serve(state: &AppState, stream: TcpStream) -> Result<(), Box<dyn std::error::
                 let request = match request {
                     Ok(Request::GetMixerDevices) => {
                         match crate::get_devices() {
-                            Ok(devices) => send(&mut ws, &Push::MixerDevices(&devices))?,
+                            Ok(devices) => {
+                                if managed {
+                                    send(&mut ws, &Push::VirtualCables(&crate::cable::managed_status()))?;
+                                    let (tx, rx) = std::sync::mpsc::channel();
+                                    if crate::send(state, Command::PhysicalConnections(tx)).is_ok() {
+                                        if let Ok((microphone, speaker)) = rx.recv_timeout(Duration::from_millis(350)) {
+                                            send(&mut ws, &Push::PhysicalConnections { microphone, speaker })?;
+                                        }
+                                    }
+                                }
+                                send(&mut ws, &Push::MixerDevices(&devices))?;
+                            }
                             Err(message) => send(&mut ws, &Push::Error { message })?,
                         }
                         continue;
                     }
-                    Ok(Request::PrepareTranslationCables { request_id }) => {
+                    Ok(Request::SetVirtualCables { request_id, count, repair }) if managed => {
+                        let result = crate::configure_soundlane_cables(state, count, repair);
+                        send(&mut ws, &Push::RoutesResult {
+                            request_id: &request_id,
+                            applied: result.is_ok(),
+                            error: result.err(),
+                        })?;
+                        continue;
+                    }
+                    Ok(Request::PrepareTranslationCables { request_id }) if !managed => {
                         let result = prepare_translation_cables(state);
                         send(&mut ws, &Push::RoutesResult {
                             request_id: &request_id,
@@ -628,7 +659,7 @@ fn handle(state: &AppState, req: Request) -> Result<bool, String> {
             );
             return Ok(true);
         }
-        Request::GetMixerDevices | Request::PrepareTranslationCables { .. } | Request::SetDeviceBindings { .. } | Request::SetRoutes { .. } => {
+        Request::GetMixerDevices | Request::SetVirtualCables { .. } | Request::PrepareTranslationCables { .. } | Request::SetDeviceBindings { .. } | Request::SetRoutes { .. } => {
             return Err("Unexpected mixer request".into());
         }
         Request::Hello { plugin, .. } => {
@@ -735,13 +766,13 @@ fn set_bindings(state: &AppState, inputs: &[Binding], outputs: &[Binding]) -> Re
     crate::send(state, Command::ReconfigureReport(send))?;
     let snapshot = receive.recv_timeout(Duration::from_secs(10))
         .map_err(|_| "The audio engine did not confirm the new devices".to_string())?;
-    for (bindings, slots) in [(inputs, &snapshot.inputs), (outputs, &snapshot.outputs)] {
+    for (role, bindings, slots) in [("microphone", inputs, &snapshot.inputs), ("speaker", outputs, &snapshot.outputs)] {
         for binding in bindings {
             let open = slots.get(binding.slot).is_some_and(|slot| {
                 slot.device == binding.device_id && (slot.connected || binding.device_id.is_empty())
             });
             if !open {
-                return Err(format!("Could not open audio device at mixer slot {}", binding.slot + 1));
+                return Err(format!("Could not open {role} at mixer slot {}", binding.slot + 1));
             }
         }
     }
