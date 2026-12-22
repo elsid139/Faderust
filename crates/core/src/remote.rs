@@ -112,6 +112,12 @@ enum Request {
         #[serde(default)]
         repair: bool,
     },
+    SetVirtualSpeaker {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        number: usize,
+        enabled: bool,
+    },
     StopVirtualCablesAndUninstallDriver {
         #[serde(rename = "requestId")]
         request_id: String,
@@ -494,6 +500,15 @@ fn serve(state: &AppState, stream: TcpStream, managed: bool) -> Result<(), Box<d
                         })?;
                         continue;
                     }
+                    Ok(Request::SetVirtualSpeaker { request_id, number, enabled }) if managed => {
+                        let result = crate::state::configure_soundlane_speaker(state, number, enabled);
+                        send(&mut ws, &Push::RoutesResult {
+                            request_id: &request_id,
+                            applied: result.is_ok(),
+                            error: result.err(),
+                        })?;
+                        continue;
+                    }
                     Ok(Request::PrepareTranslationCables { request_id }) if !managed => {
                         let result = prepare_translation_cables(state);
                         send(&mut ws, &Push::RoutesResult {
@@ -672,7 +687,7 @@ fn handle(state: &AppState, req: Request) -> Result<bool, String> {
             );
             return Ok(true);
         }
-        Request::GetMixerDevices | Request::SetVirtualCables { .. } | Request::StopVirtualCablesAndUninstallDriver { .. } | Request::PrepareTranslationCables { .. } | Request::SetDeviceBindings { .. } | Request::SetRoutes { .. } => {
+        Request::GetMixerDevices | Request::SetVirtualCables { .. } | Request::SetVirtualSpeaker { .. } | Request::StopVirtualCablesAndUninstallDriver { .. } | Request::PrepareTranslationCables { .. } | Request::SetDeviceBindings { .. } | Request::SetRoutes { .. } => {
             return Err("Unexpected mixer request".into());
         }
         Request::Hello { plugin, .. } => {
@@ -1014,6 +1029,7 @@ mod tests {
             presets: vec![],
             usb_cable: false,
             usb_cables: 1,
+            soundlane_cable_mask: None,
             sounds: Vec::new(),
         }
         .normalized();
