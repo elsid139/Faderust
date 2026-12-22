@@ -199,6 +199,8 @@ pub struct Config {
     /// How many USB cables it offers (1 to 4; 0 counts as 1).
     #[serde(default)]
     pub usb_cables: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soundlane_cable_mask: Option<u8>,
     /// Sounds of the soundboard, see [`faderust_engine::soundboard`].
     #[serde(default)]
     pub sounds: Vec<Sound>,
@@ -380,6 +382,7 @@ mod tests {
             presets: vec![],
             usb_cable: false,
             usb_cables: 1,
+            soundlane_cable_mask: None,
             sounds: Vec::new(),
         }
         .normalized()

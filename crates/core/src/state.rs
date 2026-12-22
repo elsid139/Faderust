@@ -535,6 +535,7 @@ pub fn initial_config() -> Config {
         presets: vec![],
         usb_cable: false,
         usb_cables: 1,
+        soundlane_cable_mask: None,
         sounds: Vec::new(),
     }
     .normalized()
@@ -706,15 +707,25 @@ fn soundlane_config(previous: Config) -> Config {
         label: name.into(), device: device.into(), buffer_ms: 40, master: Default::default(), release_secs: 0,
     };
     // Match the fixed USB product names so hot-plugging only opens/closes that stream.
-    let mut gains = vec![vec![Gain { muted: true, ..Gain::default() }; 2]; 2];
+    let mut gains = vec![vec![Gain { muted: true, ..Gain::default() }; 2]; 4];
     gains[0][1] = Gain::default();
-    gains[1][0] = Gain::default();
+    for speaker in &mut gains[1..] {
+        speaker[0] = Gain::default();
+    }
+    let mask = if previous.usb_cable {
+        previous.soundlane_cable_mask.map_or_else(
+            || faderust_usbcable::server::first_cables(cable::clamp_count(previous.usb_cables).min(2)),
+            usize::from,
+        ) & cable::SOUNDLANE_ALL_MASK
+    } else { 0 };
     Config {
-        inputs: vec![input("Microphone", ""), input("Soundlane Virtual 1", "Soundlane Virtual 1")],
+        inputs: vec![input("Microphone", ""), input("Soundlane Virtual 1", "Soundlane Virtual 1"),
+            input("Soundlane Virtual 3", "Soundlane Virtual 3"), input("Soundlane Virtual 4", "Soundlane Virtual 4")],
         outputs: vec![output("Speaker", ""), output("Soundlane Virtual 2", "Soundlane Virtual 2")],
         gains,
-        usb_cable: previous.usb_cable,
-        usb_cables: previous.usb_cables.min(cable::MAX_SOUNDLANE_CABLES as u8),
+        usb_cable: mask != 0,
+        usb_cables: mask.count_ones() as u8,
+        soundlane_cable_mask: Some(mask as u8),
         ..Config::default()
     }
 }
@@ -725,31 +736,55 @@ pub fn configure_soundlane_cables(
     repair: bool,
     uninstall_driver: bool,
 ) -> Result<(), String> {
-    use std::time::{Duration, Instant};
     let _change = USB_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
-    if count > cable::MAX_SOUNDLANE_CABLES {
+    if count > 2 {
         return Err("Choose up to two virtual cables".into());
     }
-    let changed = cable::configure_managed(count, repair, uninstall_driver);
-    if uninstall_driver && changed.is_err() {
-        return changed;
+    let base = faderust_usbcable::server::first_cables(count);
+    let mask = if base == cable::SOUNDLANE_BASE_MASK {
+        base | cable::managed_status().enabled_mask.unwrap_or_default()
+    } else { base };
+    configure_soundlane_mask(state, mask, if repair { base } else { 0 }, uninstall_driver, base)
+}
+
+pub fn configure_soundlane_speaker(state: &AppState, number: usize, enabled: bool) -> Result<(), String> {
+    if !matches!(number, 3 | 4) {
+        return Err("Choose virtual speaker 2 or 3".into());
     }
-    let current = cable::managed_status().count;
+    let _change = USB_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+    let current = cable::managed_status();
+    let mask = current.enabled_mask.unwrap_or_default();
+    if mask & cable::SOUNDLANE_BASE_MASK != cable::SOUNDLANE_BASE_MASK {
+        return Err("Start the primary virtual audio devices first".into());
+    }
+    let bit = 1 << (number - 1);
+    let desired = if enabled { mask | bit } else { mask & !bit };
+    let repair = enabled && mask & bit != 0 && !current.attached[number - 1];
+    if desired == mask && !repair {
+        return Ok(());
+    }
+    configure_soundlane_mask(state, desired, if repair { bit } else { 0 }, false, if enabled { bit } else { 0 })
+}
+
+fn configure_soundlane_mask(state: &AppState, mask: usize, repair_mask: usize, uninstall_driver: bool, wait_mask: usize) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    cable::configure_managed(mask, repair_mask, uninstall_driver)?;
     update_config(state, |config| {
-        config.usb_cable = current != 0;
-        config.usb_cables = current as u8;
+        config.usb_cable = mask != 0;
+        config.usb_cables = mask.count_ones() as u8;
+        config.soundlane_cable_mask = Some(mask as u8);
         Ok(())
     })?;
-    changed?;
-    if count == 0 {
+    if wait_mask == 0 {
         return Ok(());
     }
     let started = Instant::now();
     loop {
         let devices = get_devices()?;
-        let ready = (1..=count).all(|i| {
-            let tag = format!("soundlane virtual {i}");
-            [&devices.inputs, &devices.outputs].into_iter().all(|devices| {
+        let status = cable::managed_status();
+        let ready = faderust_usbcable::server::selected_cables(wait_mask).all(|i| {
+            let tag = format!("soundlane virtual {}", i + 1);
+            status.attached[i] && [&devices.inputs, &devices.outputs].into_iter().all(|devices| {
                 devices.iter().any(|device| crate::names::own_cable(&device.name).as_deref() == Some(tag.as_str()))
             })
         });
@@ -782,8 +817,11 @@ fn start_inner(host: Arc<dyn Host>, dir: &Path, managed: bool) -> Arc<AppState> 
     };
     let config = if managed { soundlane_config(config) } else { config };
     if config.usb_cable {
-        let count = cable::clamp_count(config.usb_cables);
-        let result = if managed { cable::start_managed(count) } else { cable::start(count) };
+        let result = if managed {
+            cable::start_managed(usize::from(config.soundlane_cable_mask.unwrap_or_default()))
+        } else {
+            cable::start(cable::clamp_count(config.usb_cables))
+        };
         if let Err(e) = result {
             log::write(&format!("USB-Kabel: {e}"));
         }
@@ -839,6 +877,7 @@ mod tests {
             presets: vec![],
             usb_cable: false,
             usb_cables: 1,
+            soundlane_cable_mask: None,
             sounds: Vec::new(),
         }
         .normalized()

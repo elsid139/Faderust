@@ -1,5 +1,6 @@
 # Manages only Soundlane's devices and the four attach tasks from its legacy build.
-param([string]$User, [ValidateRange(0,2)][int]$Cables, [ValidateSet('configure','repair','uninstall')][string]$Action, [int]$EnginePid)
+param([string]$User, [ValidateRange(0,15)][int]$Mask, [ValidateSet('configure','uninstall')][string]$Action,
+    [int]$EnginePid, [ValidateRange(0,15)][int]$RepairMask)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $result = Join-Path $PSScriptRoot 'result.txt'
@@ -37,7 +38,7 @@ function Assert-UsbipNotShared([string]$Usbip) {
         foreach ($entry in $task.Actions) {
             if ("$($entry.Execute) $($entry.Arguments)" -notmatch '(?i)\b(?:w?usbip(?:\.exe)?|usbip2_(?:ude|filter))\b') { continue }
             if ($task.TaskPath -eq '\' -and $entry.Execute -eq $Usbip) {
-                if ($task.TaskName -match '^Soundlane Virtual ([12])$' -and $entry.Arguments -eq "attach -r 127.0.0.1 -b 1-$($Matches[1])") { continue }
+                if ($task.TaskName -match '^Soundlane Virtual ([1-4])$' -and $entry.Arguments -eq "attach -r 127.0.0.1 -b 1-$($Matches[1])") { continue }
                 if ($task.TaskName -eq 'USBip Detach All On Reboot Or Shutdown' -and $entry.Arguments -eq 'detach --all=closeonly') { continue }
             }
             throw "The USB/IP driver may be shared with scheduled task '$($task.TaskPath)$($task.TaskName)'."
@@ -51,7 +52,7 @@ function Assert-UsbipNotShared([string]$Usbip) {
         if ($bound) { throw "The USB/IP filter driver is in use by device '$($bound.InstanceId)'." }
     }
 
-    $ownedAttach = '^(?:"' + [regex]::Escape($Usbip) + '"|' + [regex]::Escape($Usbip) + ')\s+attach -r 127\.0\.0\.1 -b 1-[12]\s*$'
+    $ownedAttach = '^(?:"' + [regex]::Escape($Usbip) + '"|' + [regex]::Escape($Usbip) + ')\s+attach -r 127\.0\.0\.1 -b 1-[1-4]\s*$'
     $clients = Get-CimInstance Win32_Process -Filter "Name = 'usbip.exe' OR Name = 'wusbip.exe'"
     if ($clients | Where-Object { $_.CommandLine -notmatch $ownedAttach }) {
         throw 'Another USB/IP client is running and may be using the driver.'
@@ -63,7 +64,7 @@ function Assert-UsbipNotShared([string]$Usbip) {
     $entries = @($ports -match '^Port \d+:')
     $addresses = @($ports -match '^\s*-> usbip://')
     if (!$entries.Count -or $entries.Count -ne $addresses.Count) { throw 'The USB/IP device list could not be verified.' }
-    $foreign = @($addresses -notmatch '^\s*-> usbip://127\.0\.0\.1:3240/1-[12]\s*$')
+    $foreign = @($addresses -notmatch '^\s*-> usbip://127\.0\.0\.1:3240/1-[1-4]\s*$')
     if ($foreign) { throw "Other devices are connected through USB/IP. $($foreign[0].Trim())" }
     $owner = Get-NetTCPConnection -State Listen | Where-Object {
         $_.LocalAddress -eq '127.0.0.1' -and $_.LocalPort -eq 3240 -and $_.OwningProcess -eq $EnginePid
@@ -105,7 +106,7 @@ function Uninstall-Usbip([string]$Usbip) {
 try {
     $usbip = Join-Path $env:ProgramFiles 'USBip\usbip.exe'
     if ($Action -eq 'uninstall') {
-        if ($Cables -ne 0) { throw 'The USB/IP driver can only be uninstalled when stopping all cables.' }
+        if ($Mask -ne 0) { throw 'The USB/IP driver can only be uninstalled when stopping all cables.' }
         Uninstall-Usbip $usbip
     }
     $script:inventory = @(Get-PnpDevice -ErrorAction Stop)
@@ -113,13 +114,14 @@ try {
         $legacy = if ($i -eq 1) { 'Faderust Cable' } else { "Faderust Cable $i" }
         Remove-Task $legacy
         Remove-CableDevice ('{0:0000}' -f $i) $legacy
-        if ($i -gt $Cables -or $Action -eq 'repair') {
+        $bit = 1 -shl ($i - 1)
+        if (!(($Mask -band $bit)) -or ($RepairMask -band $bit)) {
             $name = "Soundlane Virtual $i"
             Remove-Task $name
             Remove-CableDevice ('SL{0:0000}' -f $i) $name
         }
     }
-    if ($Cables -eq 0) { exit 0 }
+    if ($Mask -eq 0) { exit 0 }
     if (!(Test-Path -LiteralPath $usbip)) {
         $url = 'https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-x64.exe'
         $sha = '38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a'
@@ -136,7 +138,8 @@ try {
     }
     $principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
-    for ($i = 1; $i -le $Cables; $i++) {
+    for ($i = 1; $i -le 4; $i++) {
+        if (!(($Mask -band (1 -shl ($i - 1))))) { continue }
         $name = "Soundlane Virtual $i"
         if (Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue) { continue }
         $task = New-ScheduledTaskAction -Execute $usbip -Argument "attach -r 127.0.0.1 -b 1-$i"

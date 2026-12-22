@@ -40,6 +40,14 @@ pub fn busid(cable: usize) -> String {
     format!("1-{}", cable + 1)
 }
 
+pub fn first_cables(count: usize) -> usize {
+    (1 << count.min(device::MAX_CABLES)) - 1
+}
+
+pub fn selected_cables(mask: usize) -> impl DoubleEndedIterator<Item = usize> {
+    (0..device::MAX_CABLES).filter(move |&index| mask & (1 << index) != 0)
+}
+
 /// One virtual cable: what is played into it comes out of its recording side.
 pub struct Cable {
     pub ring: Arc<Ring>,
@@ -71,7 +79,7 @@ impl Cable {
 
 pub struct Server {
     cables: Vec<Arc<Cable>>,
-    count: Arc<AtomicUsize>,
+    mask: Arc<AtomicUsize>,
     brand: CableBrand,
     listener: TcpListener,
     stop: Arc<AtomicBool>,
@@ -83,7 +91,7 @@ pub struct Server {
 pub struct Stopper {
     stop: Arc<AtomicBool>,
     cables: Vec<Arc<Cable>>,
-    count: Arc<AtomicUsize>,
+    mask: Arc<AtomicUsize>,
     port: u16,
 }
 
@@ -94,14 +102,22 @@ impl Stopper {
     }
 
     pub fn count(&self) -> usize {
-        self.count.load(Ordering::SeqCst)
+        self.mask().count_ones() as usize
+    }
+
+    pub fn mask(&self) -> usize {
+        self.mask.load(Ordering::SeqCst)
     }
 
     /// Existing connections and their rings survive a growth or a tail removal.
     pub fn resize(&self, count: usize) {
-        let count = count.min(device::MAX_CABLES);
-        let before = self.count.swap(count, Ordering::SeqCst);
-        for index in (count..before).rev() {
+        self.set_mask(first_cables(count));
+    }
+
+    pub fn set_mask(&self, mask: usize) {
+        let mask = mask & first_cables(device::MAX_CABLES);
+        let before = self.mask.swap(mask, Ordering::SeqCst);
+        for index in selected_cables(before & !mask).rev() {
             self.cables[index].disconnect();
         }
     }
@@ -126,9 +142,13 @@ impl Server {
     }
 
     pub fn bind_with_brand(port: u16, count: usize, brand: CableBrand) -> io::Result<Self> {
+        Self::bind_mask(port, first_cables(count.max(1)), brand)
+    }
+
+    pub fn bind_mask(port: u16, mask: usize, brand: CableBrand) -> io::Result<Self> {
         Ok(Self {
             cables: (0..device::MAX_CABLES).map(|_| Arc::new(Cable::new())).collect(),
-            count: Arc::new(AtomicUsize::new(count.clamp(1, device::MAX_CABLES))),
+            mask: Arc::new(AtomicUsize::new(mask & first_cables(device::MAX_CABLES))),
             brand,
             // Local only: nobody else on the network may attach.
             listener: TcpListener::bind(("127.0.0.1", port))?,
@@ -140,7 +160,7 @@ impl Server {
         Stopper {
             stop: self.stop.clone(),
             cables: self.cables.clone(),
-            count: self.count.clone(),
+            mask: self.mask.clone(),
             port: self.port(),
         }
     }
@@ -164,12 +184,12 @@ impl Server {
             }
             let cables = self.cables.clone();
             let stop = self.stop.clone();
-            let count = self.count.clone();
+            let mask = self.mask.clone();
             let brand = self.brand;
             thread::Builder::new()
                 .name("usbcable-connection".into())
                 .spawn(move || {
-                    if let Err(e) = serve(stream, &cables, &count, &stop, brand) {
+                    if let Err(e) = serve(stream, &cables, &mask, &stop, brand) {
                         // A closed connection is the normal way to detach.
                         if e.kind() != io::ErrorKind::UnexpectedEof {
                             eprintln!("usbcable: connection ended: {e}");
@@ -208,14 +228,14 @@ struct IsoJob {
 fn serve(
     mut stream: TcpStream,
     cables: &[Arc<Cable>],
-    count: &AtomicUsize,
+    mask: &AtomicUsize,
     stop: &AtomicBool,
     brand: CableBrand,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     match wire::read_request(&mut stream)? {
         Request::DevList => {
-            let devices: Vec<_> = (0..count.load(Ordering::SeqCst))
+            let devices: Vec<_> = selected_cables(mask.load(Ordering::SeqCst))
                 .map(|i| device::info(&busid(i), i))
                 .collect();
             wire::write_all(&mut stream, &wire::encode_devlist_reply(&devices))?;
@@ -223,12 +243,12 @@ fn serve(
             Ok(())
         }
         Request::Import { busid: wanted } => {
-            let Some(index) = (0..count.load(Ordering::SeqCst)).find(|&i| busid(i) == wanted) else {
+            let Some(index) = selected_cables(mask.load(Ordering::SeqCst)).find(|&i| busid(i) == wanted) else {
                 return wire::write_all(&mut stream, &wire::encode_import_error());
             };
             let cable = &cables[index];
             let mut active = cable.active.lock().unwrap_or_else(|e| e.into_inner());
-            if stop.load(Ordering::SeqCst) || index >= count.load(Ordering::SeqCst) || active.is_some() {
+            if stop.load(Ordering::SeqCst) || mask.load(Ordering::SeqCst) & (1 << index) == 0 || active.is_some() {
                 return wire::write_all(&mut stream, &wire::encode_import_error());
             }
             *active = Some(stream.try_clone()?);
@@ -821,6 +841,33 @@ mod tests {
         retained.write_all(&cmd_submit(1, true, 0, get_status, 2, wire::NO_PACKETS)).unwrap();
         assert_eq!(status(&read_reply_header(&mut retained)), 0);
         retained.read_exact(&mut [0; 2]).unwrap();
+        stopper.stop();
+    }
+
+    #[test]
+    fn removing_the_third_cable_keeps_the_fourth_attached() {
+        let server = start();
+        let stopper = server.stopper();
+        stopper.set_mask(0b1011);
+        let mut fourth = connect_to(&server, "1-4");
+        fourth.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stopper.set_mask(0b1111);
+        let mut third = connect_to(&server, "1-3");
+        third.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stopper.set_mask(0b1011);
+        assert!(matches!(third.read(&mut [0]), Ok(0)));
+        assert_eq!(stopper.count(), 3);
+        assert!(stopper.attached(3));
+        let mut list = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        list.write_all(&[0x01, 0x11, 0x80, 0x05, 0, 0, 0, 0]).unwrap();
+        let mut reply = Vec::new();
+        list.read_to_end(&mut reply).unwrap();
+        assert!(!reply.windows(3).any(|window| window == b"1-3"));
+        assert!(reply.windows(3).any(|window| window == b"1-4"));
+        let get_status = [0x80, 0, 0, 0, 0, 0, 2, 0];
+        fourth.write_all(&cmd_submit(1, true, 0, get_status, 2, wire::NO_PACKETS)).unwrap();
+        assert_eq!(status(&read_reply_header(&mut fourth)), 0);
+        fourth.read_exact(&mut [0; 2]).unwrap();
         stopper.stop();
     }
 
